@@ -72,6 +72,16 @@ const kRecs = () => `recs:${S.dateStr}`;
 const getSlip = () => store.get(kSlip(), []);
 const setSlip = v => { store.set(kSlip(), v); updateBadge(); };
 const overrides = () => store.get(kOverride(), {});
+// Which sides PrizePicks offers for a line. Goblin/demon (alternate) lines are More-only, and so are
+// most 0.5 lines, so 0.5 defaults to More-only. The user can correct any line in its detail panel.
+const kSides = () => `sides:${S.dateStr}`;
+const sideRules = () => store.get(kSides(), {});
+const sideKey = it => `${it.playerId}|${it.stat}|${it.line}`;
+function allowedSides(it) {
+  const set = sideRules()[sideKey(it)];
+  if (set) return set;
+  return it.line === 0.5 ? 'more' : 'both';
+}
 
 // ---------- loading ----------
 async function pool(items, n, fn) {
@@ -252,8 +262,9 @@ function computeItem(it) {
   else if (pModel != null) pOver = blend(null, pModel);
   it.pMarket = pMarket; it.pModel = pModel; it.ev = ev; it.proj = proj;
   if (pOver == null) { it.prob = null; return it; }
-  it.pick = pOver >= 0.5 ? 'more' : 'less';
-  it.prob = Math.max(pOver, 1 - pOver);
+  it.sides = allowedSides(it);
+  if (it.sides === 'more') { it.pick = 'more'; it.prob = pOver; }
+  else { it.pick = pOver >= 0.5 ? 'more' : 'less'; it.prob = Math.max(pOver, 1 - pOver); }
   it.edge = it.prob - BEST_BREAKEVEN;
   return it;
 }
@@ -389,7 +400,7 @@ function rowHTML(i, idx) {
   const changed = Math.abs(i.line - i.bookLine) > 1e-9 ? ' ✎' : '';
   return `<button class="row ${i.edge < 0 ? 'below' : ''}" style="--i:${Math.min(idx, 14)}" data-key="${i.key}">
     <img class="av" src="${esc(p?.headshot || '')}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
-    <div class="who"><div class="nm">${esc(i.name)}${tag}</div><div class="ln"><b>${fmtLine(i.line)}${changed}</b> ${SHORT[i.stat]} · ${esc(teamAbbr(i.teamId))} ${esc(oppOf(i.teamId))}</div></div>
+    <div class="who"><div class="nm">${esc(i.name)}${tag}</div><div class="ln"><b>${fmtLine(i.line)}${changed}</b> ${SHORT[i.stat]}${i.sides === 'more' ? ' · More only' : ''} · ${esc(teamAbbr(i.teamId))} ${esc(oppOf(i.teamId))}</div></div>
     <div class="prob"><span class="side ${i.pick}">${i.pick === 'more' ? 'MORE' : 'LESS'}</span>${ring(i.prob, i.pick)}</div>
   </button>`;
 }
@@ -545,6 +556,9 @@ function pickSheetHTML(i) {
       <div class="mid"><b>${fmtLine(i.line)}</b><span>${lineNote}</span></div>
       <button data-step="0.5" aria-label="Raise line">+</button>
     </div>
+    <div class="sides-row"><span>On PrizePicks you can pick</span>
+      <div class="seg mini"><button data-sides="both" class="${i.sides !== 'more' ? 'on' : ''}">More or Less</button><button data-sides="more" class="${i.sides === 'more' ? 'on' : ''}">More only</button></div></div>
+    ${i.sides === 'more' && i.prob != null && i.prob < 0.5 ? `<div class="note-card" style="margin-top:10px">Only More is offered here, and the numbers lean Less (${pct(1 - i.prob)}). Skip this one.</div>` : ''}
     <div class="breakdown">
       <div><span>Sportsbook</span><b>${i.pMarket != null ? pct(i.pick === 'less' ? 1 - i.pMarket : i.pMarket) : '–'}</b></div>
       <div><span>Stats model</span><b>${i.pModel != null ? pct(i.pick === 'less' ? 1 - i.pModel : i.pModel) : '–'}</b></div>
@@ -596,6 +610,19 @@ $('#sheet').addEventListener('click', e => {
     $('#sheet-body').innerHTML = pickSheetHTML(i);
     $('#sheet').querySelectorAll('.ring[data-p]').forEach(r => r.style.setProperty('--p', r.dataset.p));
     if (!i.manual) renderPicks(true);
+    return;
+  }
+  const sd = e.target.closest('[data-sides]');
+  if (sd) {
+    const rules = sideRules();
+    const def = i.line === 0.5 ? 'more' : 'both';
+    if (sd.dataset.sides === def) delete rules[sideKey(i)]; else rules[sideKey(i)] = sd.dataset.sides;
+    store.set(kSides(), rules);
+    computeItem(i);
+    $('#sheet-body').innerHTML = pickSheetHTML(i);
+    $('#sheet').querySelectorAll('.ring[data-p]').forEach(r => r.style.setProperty('--p', r.dataset.p));
+    if (!i.manual) renderPicks(true);
+    toast(sd.dataset.sides === 'more' ? 'Marked More only' : 'Marked More or Less');
     return;
   }
   if (e.target.closest('#slip-toggle')) {
@@ -672,6 +699,10 @@ function slipRowHTML(r, idx) {
   const head = `<div class="slip-top"><img class="av" src="${esc(p?.headshot || '')}" alt="" onerror="this.style.visibility='hidden'">
     <div class="who"><div class="nm">${esc(s.name)}</div><div class="ln"><span class="side ${s.pick}">${s.pick === 'more' ? 'MORE' : 'LESS'}</span> <b>${fmtLine(s.line)}</b> ${SHORT[s.stat]}</div></div>`;
   const rm = `<button class="x" data-rm="${s.key}" aria-label="Remove">✕</button>`;
+  if (r.phase === 'pre' && s.pick === 'less' && allowedSides(s) === 'more') {
+    return `<div class="slip-row" style="--i:${idx}">${head}<div class="prob">${ring(s.prob || 0.5, s.pick)}${rm}</div></div>
+      <div class="slip-meta" style="margin-top:8px;color:var(--warn)"><span>PrizePicks only offers More on this line. Remove it, or mark the line "More or Less" in Picks if you can pick Less.</span></div></div>`;
+  }
   if (r.phase !== 'in' && r.phase !== 'post') {
     return `<div class="slip-row" style="--i:${idx}">${head}<div class="prob">${ring(s.prob || 0.5, s.pick)}${rm}</div></div>
       <div class="slip-meta" style="margin-top:8px"><span>${r.phase === 'err' ? "Couldn't load live stats" : g ? `Tips off ${timeOf(g.date)}` : ''}</span><span>pregame</span></div></div>`;
