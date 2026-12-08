@@ -92,6 +92,14 @@ main { max-width: 600px; margin: 0 auto; padding: 0 16px; }
 .game.sel { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
 @keyframes pulse { 50% { opacity: .3; } }
 
+.source-note { font-size: 12.5px; color: var(--muted); margin: -2px 0 10px; display: flex; align-items: center; gap: 6px; }
+.dot-live { width: 7px; height: 7px; border-radius: 50%; background: var(--more); box-shadow: 0 0 0 3px color-mix(in srgb, var(--more) 25%, transparent); }
+.pp-line { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 12px 14px; margin-top: 10px; }
+.pp-line b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.pp-line span { color: var(--muted); font-size: 13px; }
+.pp-badge { font-size: 11.5px !important; font-weight: 700; padding: 4px 8px; border-radius: 8px; background: var(--surface-2); color: var(--text) !important; }
+.pp-badge.goblin { background: color-mix(in srgb, var(--more) 16%, transparent); color: var(--more) !important; }
+.pp-badge.demon { background: color-mix(in srgb, var(--less) 16%, transparent); color: var(--less) !important; }
 .note-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 12px; font-size: 13.5px; animation: rise .35s var(--ease) both; }
 .note-card h3 { font-size: 13px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
 .inj { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid var(--line); }

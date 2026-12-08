@@ -309,3 +309,13 @@ export async function propLines(eventId) {
   }
   return out;
 }
+
+// PrizePicks NBA board, refreshed every ~10 minutes by a GitHub Actions job and served
+// next to the app (PrizePicks' feed can't be read from a web page directly).
+export async function prizePicksBoard() {
+  try {
+    const r = await fetch(`data/prizepicks-nba.json?t=${Math.floor(Date.now() / 60_000)}`, { cache: 'no-store' });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch { return null; }
+}

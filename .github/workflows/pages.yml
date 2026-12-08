@@ -1,0 +1,41 @@
+name: Publish app with fresh PrizePicks lines
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/10 * * * *" # every 10 minutes (GitHub may run it a few minutes late)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch PrizePicks NBA board
+        run: |
+          mkdir -p data
+          if ! python3 scripts/fetch_prizepicks.py data/prizepicks-nba.json; then
+            echo "Fetch failed; keeping the last published lines."
+            curl -sf https://shibisaravanan-alt.github.io/my-picks/data/prizepicks-nba.json -o data/prizepicks-nba.json || true
+          fi
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - id: deployment
+        uses: actions/deploy-pages@v4

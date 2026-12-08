@@ -78,6 +78,7 @@ const kSides = () => `sides:${S.dateStr}`;
 const sideRules = () => store.get(kSides(), {});
 const sideKey = it => `${it.playerId}|${it.stat}|${it.line}`;
 function allowedSides(it) {
+  if (it.ppSides) return it.ppSides; // straight from PrizePicks
   const set = sideRules()[sideKey(it)];
   if (set) return set;
   return it.line === 0.5 ? 'more' : 'both';
@@ -129,25 +130,28 @@ async function loadSlate() {
   await loadProps();
 }
 
+// PrizePicks team codes that differ from ESPN's.
+const PP_TEAM = { GSW: 'GS', NOP: 'NO', NYK: 'NY', SAS: 'SA', UTA: 'UTAH', WAS: 'WSH', PHO: 'PHX' };
+const PP_FRESH_MS = 3 * 3600_000;
+
 async function loadProps() {
   const pre = S.games.filter(g => g.state === 'pre');
-  const lines = (await pool(pre, 4, g => D.propLines(g.id))).flat().filter(Boolean);
+  const [bookLines, board] = await Promise.all([
+    pool(pre, 4, g => D.propLines(g.id)).then(x => x.flat().filter(Boolean)),
+    D.prizePicksBoard(),
+  ]);
   S.propsAt = Date.now();
-  // One line per player+stat: if a book lists alternates, keep the most balanced (main) line.
-  const byKey = new Map();
-  for (const l of lines) {
-    const p = S.playerById.get(l.athleteId);
-    if (!p) continue;
-    // PrizePicks sets standard lines near 50/50. Heavily lopsided book lines (like 0.5 blocks at -300)
-    // aren't on PrizePicks' standard board, so they'd show fake edges. Keep near-even lines only.
-    const fair = devigPower(l.over, l.under);
-    if (fair == null || fair < 0.36 || fair > 0.64) continue;
-    const it = { key: `${l.athleteId}|${l.stat}`, playerId: l.athleteId, name: p.name, teamId: p.teamId, gameId: l.eventId, stat: l.stat, bookLine: l.line, over: l.over, under: l.under };
-    const cur = byKey.get(it.key);
-    const balance = x => Math.abs(americanProb(x.over) - americanProb(x.under));
-    if (!cur || balance(it) < balance(cur)) byKey.set(it.key, it);
+  // Every sportsbook line, by player+stat. Used to price PrizePicks lines (shifted to PrizePicks' number).
+  S.book = new Map();
+  for (const l of bookLines) {
+    const k = `${l.athleteId}|${l.stat}`;
+    if (!S.book.has(k)) S.book.set(k, []);
+    S.book.get(k).push(l);
   }
-  S.items = [...byKey.values()];
+  const fresh = board && board.projections?.length && Date.now() - Date.parse(board.updated) < PP_FRESH_MS;
+  S.source = fresh ? 'prizepicks' : 'book';
+  S.ppUpdated = board?.updated || null;
+  S.items = fresh ? itemsFromPrizePicks(board.projections) : itemsFromBook(bookLines);
   S.items.forEach(computeItem);
   renderPicks();
   // Then layer in the stats model, player by player.
@@ -163,6 +167,43 @@ async function loadProps() {
   progress(1);
   renderPicks(true);
   snapshotRecs();
+}
+
+function itemsFromPrizePicks(projections) {
+  const byName = new Map();
+  for (const p of S.players) byName.set(`${norm(p.name)}|${teamAbbr(p.teamId)}`, p);
+  const byNameOnly = new Map(S.players.map(p => [norm(p.name), p]));
+  const items = [];
+  for (const x of projections) {
+    if (!STATS[x.stat] || x.line == null) continue;
+    const team = PP_TEAM[x.team] || x.team;
+    const p = byName.get(`${norm(x.player)}|${team}`) || byNameOnly.get(norm(x.player));
+    if (!p) continue;
+    const g = S.gameByTeam.get(p.teamId);
+    if (!g || g.state !== 'pre') continue;
+    items.push({
+      key: `${p.id}|${x.stat}|${x.type}|${x.line}`, playerId: p.id, name: p.name, teamId: p.teamId, gameId: g.id,
+      stat: x.stat, line: x.line, bookLine: x.line, pp: true, ppType: x.type, ppSides: x.sides,
+    });
+  }
+  return items;
+}
+
+// Fallback when PrizePicks data isn't available: near-even sportsbook lines, which usually match
+// PrizePicks' standard board. Lopsided lines (like 0.5 blocks at -300) aren't on it, so they're skipped.
+function itemsFromBook(lines) {
+  const byKey = new Map();
+  for (const l of lines) {
+    const p = S.playerById.get(l.athleteId);
+    if (!p) continue;
+    const fair = devigPower(l.over, l.under);
+    if (fair == null || fair < 0.36 || fair > 0.64) continue;
+    const it = { key: `${l.athleteId}|${l.stat}`, playerId: l.athleteId, name: p.name, teamId: p.teamId, gameId: l.eventId, stat: l.stat, bookLine: l.line, over: l.over, under: l.under };
+    const cur = byKey.get(it.key);
+    const balance = x => Math.abs(americanProb(x.over) - americanProb(x.under));
+    if (!cur || balance(it) < balance(cur)) byKey.set(it.key, it);
+  }
+  return [...byKey.values()];
 }
 
 // ---------- analysis ----------
@@ -237,7 +278,14 @@ async function projectPlayer(playerId) {
 
 // The core calculation for one pick: fair sportsbook probability + stats model, blended.
 function computeItem(it) {
-  const line = it.manual ? it.line : (overrides()[it.key] ?? it.bookLine);
+  if (it.pp) {
+    // Price PrizePicks' exact line from the closest sportsbook line for the same player and stat.
+    const book = S.book?.get(`${it.playerId}|${it.stat}`) || [];
+    const near = book.reduce((a, b) => (!a || Math.abs(b.line - it.line) < Math.abs(a.line - it.line) ? b : a), null);
+    if (near && Math.abs(near.line - it.line) <= Math.max(3, it.line * 0.25)) { it.bookLine = near.line; it.over = near.over; it.under = near.under; }
+    else { it.bookLine = it.line; it.over = null; it.under = null; }
+  }
+  const line = it.manual || it.pp ? it.line : (overrides()[it.key] ?? it.bookLine);
   it.line = line;
   const proj = S.proj.get(it.playerId);
   it.out = !!proj?.out;
@@ -274,11 +322,14 @@ function snapshotRecs() {
   const recs = store.get(kRecs(), []);
   const keep = recs.filter(r => S.gameById.get(r.gameId)?.state !== 'pre');
   const fresh = S.items
-    .filter(i => i.prob != null && i.edge > 0 && !i.out && i.pMarket != null && S.gameById.get(i.gameId)?.state === 'pre')
+    .filter(i => i.prob != null && i.edge > 0 && !i.out && i.pMarket != null && isStandard(i) && S.gameById.get(i.gameId)?.state === 'pre')
     .sort((a, b) => b.prob - a.prob).slice(0, 15)
     .map(i => ({ key: i.key, playerId: i.playerId, name: i.name, gameId: i.gameId, stat: i.stat, line: i.line, pick: i.pick, prob: i.prob }));
   store.set(kRecs(), [...keep, ...fresh.filter(f => !keep.some(k => k.key === f.key))]);
 }
+
+const isStandard = i => !i.pp || i.ppType === 'standard';
+const TYPE_LABEL = { goblin: 'Goblin', demon: 'Demon' };
 
 // ---------- picks screen ----------
 const teamAbbr = id => { const g = S.gameByTeam.get(id); return g ? (g.home.id === id ? g.home.abbr : g.away.abbr) : ''; };
@@ -302,9 +353,11 @@ $('#games').addEventListener('click', e => {
 });
 
 function renderChips() {
-  $('#chips').innerHTML = CHIPS.map(([k, l]) => `<button class="chip ${S.filter === k ? 'on' : ''}" data-f="${k}">${l}</button>`).join('');
+  const alt = S.source === 'prizepicks' ? `<button class="chip ${S.showAlt ? 'on' : ''}" data-alt="1">Goblins &amp; demons</button>` : '';
+  $('#chips').innerHTML = CHIPS.map(([k, l]) => `<button class="chip ${S.filter === k ? 'on' : ''}" data-f="${k}">${l}</button>`).join('') + alt;
 }
 $('#chips').addEventListener('click', e => {
+  if (e.target.closest('[data-alt]')) { S.showAlt = !S.showAlt; S.showAll = false; renderPicks(); return; }
   const b = e.target.closest('[data-f]');
   if (!b) return;
   S.filter = b.dataset.f; S.showAll = false;
@@ -318,6 +371,17 @@ function statusWord(st) {
 }
 
 // Injury notes for the selected game, written in our own words.
+function renderSource() {
+  const el = $('#source-note');
+  if (!S.items.length && !S.ppUpdated) { el.innerHTML = ''; return; }
+  if (S.source === 'prizepicks') {
+    const mins = Math.max(0, Math.round((Date.now() - Date.parse(S.ppUpdated)) / 60_000));
+    el.innerHTML = `<span class="dot-live"></span>PrizePicks lines · updated ${mins < 1 ? 'just now' : `${mins} min ago`}`;
+  } else {
+    el.innerHTML = `PrizePicks lines unavailable right now · showing sportsbook lines`;
+  }
+}
+
 function renderGameNote() {
   const g = S.gameById.get(S.gameSel);
   if (!g) { $('#game-note').innerHTML = ''; return; }
@@ -339,14 +403,16 @@ function visibleItems() {
   const q = norm(S.query);
   return S.items
     .filter(i => i.prob != null && !i.out)
+    .filter(i => !i.pp || (S.showAlt ? i.ppType !== 'standard' : i.ppType === 'standard'))
     .filter(i => S.filter === 'all' || i.stat === S.filter)
     .filter(i => !S.gameSel || i.gameId === S.gameSel)
     .filter(i => !q || norm(i.name).includes(q))
-    .sort((a, b) => b.prob - a.prob);
+    // Picks priced by a sportsbook come first; stats-only estimates are less reliable.
+    .sort((a, b) => (b.pMarket != null) - (a.pMarket != null) || b.prob - a.prob);
 }
 
 function renderHero() {
-  const candidates = S.items.filter(i => i.prob != null && !i.out && i.edge > 0 && i.pMarket != null && S.gameById.get(i.gameId)?.state === 'pre');
+  const candidates = S.items.filter(i => i.prob != null && !i.out && i.edge > 0 && i.pMarket != null && isStandard(i) && S.gameById.get(i.gameId)?.state === 'pre');
   const best = bestEntry(candidates);
   if (!best || best.ev <= 1) {
     $('#hero').innerHTML = S.items.length ? `<div class="hero"><div class="eyebrow">Best entry</div><div class="headline"><h2>Nothing clears break-even yet</h2></div><div class="muted small">No combination of tonight's picks has a positive expected return right now. Lines move during the day, so check back.</div></div>` : '';
@@ -397,10 +463,11 @@ function rowHTML(i, idx) {
     : flags.includes('RETURNING') || flags.includes('RAMPING') ? '<span class="tag">Returning</span>'
     : flags.includes('MIN LIMIT') ? '<span class="tag">Min limit</span>'
     : flags.includes('TEAMMATE OUT') ? '<span class="tag">Teammate out</span>' : '';
-  const changed = Math.abs(i.line - i.bookLine) > 1e-9 ? ' ✎' : '';
-  return `<button class="row ${i.edge < 0 ? 'below' : ''}" style="--i:${Math.min(idx, 14)}" data-key="${i.key}">
+  const changed = !i.pp && Math.abs(i.line - i.bookLine) > 1e-9 ? ' ✎' : '';
+  const kind = (TYPE_LABEL[i.ppType] ? ` · ${TYPE_LABEL[i.ppType]}` : '') + (i.pMarket == null ? ' · Stats only' : '');
+  return `<button class="row ${i.edge < 0 && isStandard(i) ? 'below' : ''}" style="--i:${Math.min(idx, 14)}" data-key="${i.key}">
     <img class="av" src="${esc(p?.headshot || '')}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
-    <div class="who"><div class="nm">${esc(i.name)}${tag}</div><div class="ln"><b>${fmtLine(i.line)}${changed}</b> ${SHORT[i.stat]}${i.sides === 'more' ? ' · More only' : ''} · ${esc(teamAbbr(i.teamId))} ${esc(oppOf(i.teamId))}</div></div>
+    <div class="who"><div class="nm">${esc(i.name)}${tag}</div><div class="ln"><b>${fmtLine(i.line)}${changed}</b> ${SHORT[i.stat]}${kind}${i.sides === 'more' ? ' · More only' : ''} · ${esc(teamAbbr(i.teamId))} ${esc(oppOf(i.teamId))}</div></div>
     <div class="prob"><span class="side ${i.pick}">${i.pick === 'more' ? 'MORE' : 'LESS'}</span>${ring(i.prob, i.pick)}</div>
   </button>`;
 }
@@ -408,6 +475,7 @@ function rowHTML(i, idx) {
 let lastListSig = '';
 function renderPicks(quiet = false) {
   renderChips();
+  renderSource();
   renderGameNote();
   renderHero();
   const list = $('#list');
@@ -509,9 +577,10 @@ function barsHTML(i) {
 function whyList(i) {
   const notes = [];
   if (i.pMarket != null) {
-    const at = Math.abs(i.line - i.bookLine) < 1e-9 ? `at ${fmtLine(i.bookLine)}` : `at ${fmtLine(i.bookLine)}, shifted to your line of ${fmtLine(i.line)}`;
+    const at = Math.abs(i.line - i.bookLine) < 1e-9 ? `at ${fmtLine(i.bookLine)}` : `at ${fmtLine(i.bookLine)}, shifted to ${i.pp ? "PrizePicks'" : 'your'} line of ${fmtLine(i.line)}`;
     notes.push(`Sportsbook price ${at}: ${pct(i.pick === 'more' ? i.pMarket : 1 - i.pMarket)} ${i.pick === 'more' ? 'More' : 'Less'} once the book's cut is removed.`);
   }
+  if (i.pMarket == null && i.pp) notes.push('No sportsbook line close to this number, so this uses the stats model alone (less reliable).');
   if (i.ev) notes.push(`Stats model projects ${i.ev.mu.toFixed(1)} ${SHORT[i.stat]} in about ${i.proj.projMin.toFixed(0)} minutes.`);
   if (i.proj?.ok) notes.push(...i.proj.notes, ...(i.ev?.luckNotes || []));
   if (i.ev) {
@@ -549,15 +618,17 @@ function pickSheetHTML(i) {
       ${ring(i.prob, i.pick, true, 'to hit')}
       <div class="txt"><div class="big-side ${i.pick}">${i.pick === 'more' ? 'More' : 'Less'} ${fmtLine(i.line)}</div>
       <div style="font-weight:600">${esc(STATS[i.stat].label)}</div>
-      <div class="edge">${clearsText(i.prob)}</div></div>
+      <div class="edge">${isStandard(i) ? clearsText(i.prob) : 'Payout differs from standard'}</div></div>
     </div>` : `<div class="verdict"><div class="txt muted">Not enough data to price this line.</div></div>`}
+    ${i.pp ? `<div class="pp-line"><div><b>${fmtLine(i.line)}</b> <span>${esc(STATS[i.stat].label)}</span></div><span class="pp-badge ${i.ppType}">PrizePicks ${TYPE_LABEL[i.ppType] || 'standard'} · ${i.sides === 'more' ? 'More only' : 'More or Less'}</span></div>
+    ${!isStandard(i) ? `<div class="note-card" style="margin-top:10px">${i.ppType === 'goblin' ? 'Goblin lines are easier to hit and pay less than standard.' : 'Demon lines are harder to hit and pay more than standard.'} The break-evens in this app are for standard lines only, so check the payout PrizePicks shows before adding this.</div>` : ''}` : `
     <div class="stepper">
       <button data-step="-0.5" aria-label="Lower line">−</button>
       <div class="mid"><b>${fmtLine(i.line)}</b><span>${lineNote}</span></div>
       <button data-step="0.5" aria-label="Raise line">+</button>
     </div>
     <div class="sides-row"><span>On PrizePicks you can pick</span>
-      <div class="seg mini"><button data-sides="both" class="${i.sides !== 'more' ? 'on' : ''}">More or Less</button><button data-sides="more" class="${i.sides === 'more' ? 'on' : ''}">More only</button></div></div>
+      <div class="seg mini"><button data-sides="both" class="${i.sides !== 'more' ? 'on' : ''}">More or Less</button><button data-sides="more" class="${i.sides === 'more' ? 'on' : ''}">More only</button></div></div>`}
     ${i.sides === 'more' && i.prob != null && i.prob < 0.5 ? `<div class="note-card" style="margin-top:10px">Only More is offered here, and the numbers lean Less (${pct(1 - i.prob)}). Skip this one.</div>` : ''}
     <div class="breakdown">
       <div><span>Sportsbook</span><b>${i.pMarket != null ? pct(i.pick === 'less' ? 1 - i.pMarket : i.pMarket) : '–'}</b></div>

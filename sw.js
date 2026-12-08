@@ -1,6 +1,6 @@
 // Caches the app shell so it opens instantly from the home screen.
 // Live data always comes from the network.
-const CACHE = 'mypicks-v4';
+const CACHE = 'mypicks-v5';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/data.js', 'js/model.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-180.png'];
 
 self.addEventListener('install', e => {
