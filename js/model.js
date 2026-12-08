@@ -408,3 +408,119 @@ export function liveChance({ current, line, pick, rate, projMin, minPlayed, game
   const p = pick === 'more' ? pOver : 1 - pOver;
   return { p: Math.min(1, Math.max(0, p)), remMin, mu };
 }
+
+// ---- Market math -----------------------------------------------------------
+// Sportsbook odds are the strongest public signal for player props. Standard workflow
+// for pick'em: remove the book's margin ("devig"), then compare the fair probability
+// with the break-even for your PrizePicks entry type.
+
+export const americanToProb = a => (a < 0 ? -a / (-a + 100) : 100 / (a + 100));
+
+// Power-method devig: find k so that p_over^k + p_under^k = 1. Handles uneven prices
+// better than simple normalization (the multiplicative method).
+export function devigPower(overAmerican, underAmerican) {
+  const po = americanToProb(overAmerican), pu = americanToProb(underAmerican);
+  if (!(po > 0 && pu > 0)) return null;
+  if (po + pu <= 1) return po / (po + pu);
+  let lo = 1, hi = 10;
+  for (let i = 0; i < 60; i++) {
+    const k = (lo + hi) / 2;
+    if (po ** k + pu ** k > 1) lo = k; else hi = k;
+  }
+  return po ** ((lo + hi) / 2);
+}
+
+// Current standard PrizePicks payouts (prizepicks.com/resources/prizepicks-payouts, Oct 19 2026).
+// Demons and goblins change these, so they are not used here.
+export const PAYOUTS = {
+  power: { 2: [3], 3: [6], 4: [10], 5: [20], 6: [37.5] },
+  flex: { 2: [2, 0.5], 3: [3, 1], 4: [6, 1.5], 5: [10, 2, 0.4], 6: [25, 2, 0.4] },
+};
+
+// Expected payout multiple of an entry, given each pick's win probability.
+// pays[j] = multiple for j misses (0 misses first).
+export function entryEV(probs, pays) {
+  let dist = [1]; // dist[k] = P(k hits so far)
+  for (const p of probs) {
+    const next = new Array(dist.length + 1).fill(0);
+    dist.forEach((q, k) => { next[k + 1] += q * p; next[k] += q * (1 - p); });
+    dist = next;
+  }
+  const n = probs.length;
+  return pays.reduce((s, m, misses) => s + m * (dist[n - misses] || 0), 0);
+}
+
+// Per-pick win rate needed to break even for each entry type.
+export const BREAKEVENS = (() => {
+  const out = [];
+  for (const [kind, table] of Object.entries(PAYOUTS)) {
+    for (const [n, pays] of Object.entries(table)) {
+      let lo = 0.3, hi = 0.9;
+      for (let i = 0; i < 50; i++) {
+        const p = (lo + hi) / 2;
+        if (entryEV(new Array(+n).fill(p), pays) < 1) lo = p; else hi = p;
+      }
+      out.push({ kind, n: +n, pays, be: (lo + hi) / 2, label: `${n}-pick ${kind === 'power' ? 'Power' : 'Flex'}` });
+    }
+  }
+  return out.sort((a, b) => a.be - b.be);
+})();
+export const BEST_BREAKEVEN = BREAKEVENS[0].be;
+
+const logit = p => Math.log(p / (1 - p));
+const sigmoid = x => 1 / (1 + Math.exp(-x));
+
+// Shift the model's distribution so it agrees with the market at the book's line, then read
+// the probability at a different line (when PrizePicks' number differs from the sportsbook's).
+export function marketAtLine(bookLine, pOverFair, line, ev, continuous = false) {
+  if (Math.abs(bookLine - line) < 1e-9) return pOverFair;
+  const sig = mu => ev.sigma * Math.sqrt(Math.max(mu, 0.05) / Math.max(ev.mu, 0.05));
+  let lo = 0.01, hi = Math.max(bookLine * 3 + 10, ev.mu * 3);
+  for (let i = 0; i < 60; i++) {
+    const m = (lo + hi) / 2;
+    if (lineProbs(bookLine, m, sig(m), continuous).over < pOverFair) lo = m; else hi = m;
+  }
+  const muM = (lo + hi) / 2;
+  return lineProbs(line, muM, sig(muM), continuous).over;
+}
+
+// Final probability: blend market and model on the log-odds scale. The market gets most of
+// the weight because it already prices injuries, minutes and matchups; the model adds signal
+// on fresh news (teammates out, minutes limits) the line may not fully reflect.
+export const MARKET_WEIGHT = 0.7;
+export const MAX_MODEL_SHIFT = 0.07;
+export function blend(pMarket, pModel) {
+  const clamp = p => Math.min(0.97, Math.max(0.03, p));
+  // Box-score models are overconfident (especially on low counts like blocks and steals),
+  // so pull the model halfway toward 50% before using it.
+  const shrunk = 0.5 + (clamp(pModel) - 0.5) * 0.5;
+  if (pMarket == null) return shrunk;
+  const mixed = sigmoid(MARKET_WEIGHT * logit(clamp(pMarket)) + (1 - MARKET_WEIGHT) * logit(shrunk));
+  // The market stays the anchor: the model can move it at most a few points either way.
+  return Math.min(pMarket + MAX_MODEL_SHIFT, Math.max(pMarket - MAX_MODEL_SHIFT, mixed));
+}
+
+// Pick the entry type and picks with the best expected return.
+// Picks from the same game are correlated, so at most one pick per player and two per game.
+export function diversify(picks) {
+  const sorted = [...picks].sort((a, b) => b.prob - a.prob);
+  const chosen = [], perGame = {}, players = new Set();
+  for (const p of sorted) {
+    if (chosen.length >= 6) break;
+    if (players.has(p.playerId) || (perGame[p.gameId] || 0) >= 2) continue;
+    chosen.push(p); players.add(p.playerId); perGame[p.gameId] = (perGame[p.gameId] || 0) + 1;
+  }
+  return chosen;
+}
+
+export function bestEntry(picks) {
+  const chosen = diversify(picks);
+  let best = null;
+  for (const b of BREAKEVENS) {
+    if (chosen.length < b.n) continue;
+    const legs = chosen.slice(0, b.n);
+    const ev = entryEV(legs.map(l => l.prob), b.pays);
+    if (!best || ev > best.ev) best = { ...b, legs, ev };
+  }
+  return best;
+}

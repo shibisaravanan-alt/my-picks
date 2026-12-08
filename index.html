@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>My Picks</title>
-  <meta name="description" content="NBA PrizePicks lines ranked by statistical probability. Not guarantees.">
-  <meta name="theme-color" content="#0d1117">
+  <meta name="description" content="NBA player props ranked by fair probability against PrizePicks break-evens. Probabilities, not guarantees.">
+  <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f6fa" media="(prefers-color-scheme: light)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="My Picks">
@@ -16,108 +17,67 @@
 </head>
 <body>
   <header class="top">
-    <div class="brand">
-      <img src="icons/icon-192.png" alt="" width="28" height="28">
-      <h1>My Picks</h1>
-      <span class="league">NBA</span>
+    <div class="title">
+      <h1 id="screen-title">Tonight</h1>
+      <button id="day-btn" class="day" aria-label="Switch day"><span id="day-label">Today</span> <span class="chev">⌄</span></button>
     </div>
-    <div class="day-toggle" role="tablist" aria-label="Slate day">
-      <button data-day="0" class="on">Today</button>
-      <button data-day="1">Tomorrow</button>
-    </div>
+    <button id="info-btn" class="icon-btn" aria-label="How it works">i</button>
+    <div id="progress" class="progress"><div></div></div>
   </header>
 
   <main>
-    <section id="view-board" class="view on">
+    <section id="view-picks" class="view on">
       <div id="games" class="games" aria-label="Games"></div>
-
-      <div class="card add">
-        <h2>Add a PrizePicks line</h2>
-        <div class="field player-field">
-          <input id="player-input" type="search" placeholder="Search a player on tonight's slate" autocomplete="off" autocapitalize="words">
-          <ul id="player-results" class="results" hidden></ul>
-        </div>
-        <div id="quick-proj" class="quick-proj" hidden></div>
-        <div class="row">
-          <select id="stat-select" aria-label="Stat"></select>
-          <input id="line-input" type="number" inputmode="decimal" step="0.5" min="0" placeholder="Line">
-          <button id="add-btn" class="primary">Add</button>
-        </div>
-        <details class="paste">
-          <summary>Paste several lines</summary>
-          <textarea id="paste-input" rows="4" placeholder="One per line, e.g.&#10;Pascal Siakam 23.5 points&#10;Tyrese Haliburton PRA 30.5&#10;Andrew Nembhard 2.5 3PM"></textarea>
-          <button id="paste-btn">Add all</button>
-          <p id="paste-msg" class="muted small"></p>
-        </details>
+      <div id="game-note"></div>
+      <div id="hero"></div>
+      <div class="search-wrap">
+        <input id="search" type="search" placeholder="Search players" autocomplete="off" autocapitalize="words" enterkeyhint="search">
       </div>
-
-      <div class="rank-head">
-        <h2>Best chances tonight</h2>
-        <button id="clear-btn" class="link">Clear</button>
-      </div>
-      <p class="legend small muted">
-        <span class="dot good"></span> clears 2-pick Power (57.7%)
-        <span class="dot ok"></span> clears Flex (54.3%)
-        <span class="dot meh"></span> below break-even
-      </p>
-      <div id="ranked"></div>
-
-      <div class="card">
-        <div class="rank-head">
-          <h2>Tonight's projections</h2>
-          <button id="scan-btn">Load</button>
-        </div>
-        <p class="small muted">Projected stats for every rotation player. Compare these with the lines in the PrizePicks app, then tap a row to add a line.</p>
-        <div id="scan"></div>
-      </div>
+      <div id="chips" class="chips" role="tablist" aria-label="Stat filter"></div>
+      <div id="list" class="list"></div>
     </section>
 
-    <section id="view-live" class="view">
-      <div class="rank-head">
-        <h2>Tracked picks</h2>
-        <span id="live-updated" class="small muted"></span>
-      </div>
-      <div id="live"></div>
+    <section id="view-slip" class="view">
+      <div id="slip-summary"></div>
+      <div id="slip" class="list"></div>
+    </section>
+
+    <section id="view-record" class="view">
       <div id="record"></div>
-    </section>
-
-    <section id="view-news" class="view">
-      <h2>Injury and role updates</h2>
-      <p class="small muted">Summarized from public injury reports and news in our own words. Tap a source to read the original.</p>
-      <div id="news"></div>
-    </section>
-
-    <section id="view-about" class="view">
-      <div class="card prose">
-        <h2>How My Picks works</h2>
-        <p>For each line, the app projects tonight's minutes, then how much the player produces per minute, then sets a range of likely outcomes around that. The percentage is the chance the stat lands on that side of the line.</p>
-        <ul>
-          <li><b>Minutes:</b> recent role weighted toward the last 10 games. Cut for injury returns and minutes limits, back-to-backs and likely blowouts. Raised when a teammate is newly ruled out.</li>
-          <li><b>Production:</b> per-minute rates, recent form blended with the full season.</li>
-          <li><b>Matchup:</b> uses the team's expected points from the betting total and spread, which reflects pace and the opponent's defense. If there are no odds, it uses the opponent's points allowed.</li>
-          <li><b>Hit rate:</b> how often the player cleared this line in the last 15 games, given a small weight.</li>
-        </ul>
-        <p><b>Break-even:</b> with standard payouts, a Flex entry needs each pick to hit about 54.3% of the time to pay off over time, and a 2-pick Power needs about 57.7%. Payouts change, so check the PrizePicks app.</p>
-        <p><b>Lines:</b> PrizePicks has no free public feed, so you type in or paste the lines you see. The app never places entries.</p>
-        <p><b>Promos:</b> there's no public feed for these. Check the PrizePicks app.</p>
-        <p><b>Teammates out:</b> when a rotation player is newly ruled out, the app finds this season's games where he sat and leans on how each teammate did in those games. With fewer than 3 such games, it uses a role estimate instead: minutes go mostly to the same position, and shots to players who already create their own.</p>
-        <p><b>Hot and cold streaks:</b> more shots or minutes is a real change. Making a higher share of the same shots usually isn't. So recent scoring is pulled partway back toward the player's season shooting.</p>
-        <p><b>Building entries:</b> picks from the same game are connected. If a point guard gets a lot of assists, his teammates probably scored. Spreading picks across games keeps them more independent.</p>
-        <p><b>Your record:</b> the Live tab grades every line you add once its game ends. Check whether the "65%" picks really hit about 65% of the time before trusting the numbers with real money.</p>
-        <p class="warn">These are probabilities, not guarantees. Even a 65% pick misses about 1 time in 3. Only play with money you can afford to lose. Check that pick'em contests are legal where you live and that you meet the age limit (often 18+, 21+ in some states). Set a season budget and don't chase losses. If gambling stops being fun, call or text 1-800-GAMBLER.</p>
-        <p class="small muted">Data: ESPN public scores, injuries, odds and game logs. Not affiliated with PrizePicks or ESPN.</p>
-      </div>
     </section>
   </main>
 
   <nav class="tabs" aria-label="Sections">
-    <button data-view="board" class="on"><span class="ic">◎</span>Board</button>
-    <button data-view="live"><span class="ic">●</span>Live</button>
-    <button data-view="news"><span class="ic">✚</span>News</button>
-    <button data-view="about"><span class="ic">?</span>How it works</button>
+    <button data-view="picks" class="on"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 4a5 5 0 1 1 0 10 5 5 0 0 1 0-10Zm0 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"/></svg>Picks</button>
+    <button data-view="slip"><svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v16.5l-3-2-2 2-2-2-2 2-2-2-3 2V4a1 1 0 0 1 1-1Zm3 5v2h6V8H9Zm0 4v2h6v-2H9Z"/></svg>Slip<span id="slip-count" class="badge" hidden></span></button>
+    <button data-view="record"><svg viewBox="0 0 24 24"><path d="M4 20V10h3v10H4Zm6.5 0V4h3v16h-3ZM17 20v-7h3v7h-3Z"/></svg>Record</button>
   </nav>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="scrim" class="scrim" hidden></div>
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="grab"></div>
+    <div id="sheet-body"></div>
+  </div>
+
+  <div id="toast" class="toast" role="status"></div>
+
+  <template id="info-tpl">
+    <div class="sheet-head"><h2>How My Picks works</h2><button class="icon-btn close" aria-label="Close">✕</button></div>
+    <div class="prose">
+      <p>Every percentage is the estimated chance a pick wins. It comes from two sources:</p>
+      <ol>
+        <li><b>The sportsbook price.</b> DraftKings' odds on the same prop, with the book's built-in cut removed (power method). Betting markets already price in injuries, minutes and matchups, so this gets most of the weight (70%).</li>
+        <li><b>A stats model (30%).</b> Projects minutes first (recent role, injury returns, minutes limits, back-to-backs, blowout risk, teammates newly out using games they missed this season), then per-minute production. Hot shooting is pulled back toward the season average, and the game total and spread set the scoring environment.</li>
+      </ol>
+      <p>The two are combined on the log-odds scale. Box-score models are overconfident, so the model's view is halved first, and it can move the sportsbook's number by at most 7 points. When PrizePicks' line differs from the sportsbook's, adjust it in the pick and the app recalculates at your number.</p>
+      <p><b>Break-even</b> comes from PrizePicks' current standard payouts. The easiest bar is a 5 or 6-pick Flex (about 54.3% per pick). A 2-pick Power needs 57.7%. Demons and goblins pay differently and aren't covered.</p>
+      <p><b>Best entry</b> picks the entry type with the highest expected return from the top picks. It allows at most two picks from the same game, since those results tend to move together.</p>
+      <p><b>Lines:</b> PrizePicks' terms don't allow automated access, so the app uses public sportsbook lines (via ESPN), which PrizePicks lines usually match. Always check the line in PrizePicks before you play.</p>
+      <p class="warn">These are probabilities, not guarantees. Even a 60% pick loses 4 times out of 10. Check that pick'em is legal where you live and that you meet the age limit. Set a season budget and don't chase losses. Need help? Call or text 1-800-GAMBLER.</p>
+      <p class="muted small">Data: ESPN public scores, injuries, odds and game logs. Not affiliated with PrizePicks, DraftKings or ESPN.</p>
+    </div>
+  </template>
+
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

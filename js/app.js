@@ -1,97 +1,158 @@
 import * as D from './data.js';
-import { STATS, BREAKEVEN, project, evaluate, liveChance, interpretNotes, statValue, timeline } from './model.js';
+import {
+  STATS, project, evaluate, liveChance, interpretNotes, statValue, timeline,
+  devigPower, marketAtLine, blend, bestEntry, diversify, entryEV, BREAKEVENS, BEST_BREAKEVEN, PAYOUTS,
+} from './model.js';
 
-// ---------- state ----------
+const SHORT = { pts: 'PTS', reb: 'REB', ast: 'AST', pra: 'PRA', pr: 'PTS+REB', pa: 'PTS+AST', ra: 'REB+AST', fg3m: '3PM', stl: 'STL', blk: 'BLK', to: 'TO', fantasy: 'FANTASY', bs: 'BLK+STL', fga: 'FGA', ftm: 'FTM' };
+const CHIPS = [['all', 'All'], ['pts', 'Points'], ['reb', 'Rebounds'], ['ast', 'Assists'], ['pra', 'PRA'], ['fg3m', '3PM'], ['pr', 'Pts+Reb'], ['pa', 'Pts+Ast'], ['ra', 'Reb+Ast']];
+const MANUAL_STATS = ['pts', 'reb', 'ast', 'pra', 'fg3m', 'pr', 'pa', 'ra', 'stl', 'blk', 'to', 'fantasy'];
+
 const S = {
-  dayOffset: 0,
-  dateStr: '',
-  games: [],
-  gameByTeam: new Map(), // teamId -> game
-  players: [], // {id, name, pos, headshot, teamId}
-  playerById: new Map(),
-  injuries: new Map(),
-  standings: null,
-  news: [],
-  selected: null,
-  openCards: new Set(),
-  liveTimer: null,
+  dayOffset: 0, dateStr: '',
+  games: [], gameByTeam: new Map(), gameById: new Map(),
+  players: [], playerById: new Map(),
+  injuries: new Map(), standings: null, news: [],
+  items: [], // board: one per player+stat with a sportsbook line
+  proj: new Map(), // playerId -> projection
+  filter: 'all', gameSel: null, query: '', showAll: false,
+  sheet: null, liveTimer: null, propsAt: 0,
 };
 
+// ---------- helpers ----------
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pct = p => `${Math.round(p * 100)}%`;
-const norm = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+const norm = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+const fmtLine = l => (Number.isInteger(l) ? `${l}` : l.toFixed(1));
+const timeOf = iso => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const americanProb = a => (a < 0 ? -a / (-a + 100) : 100 / (a + 100));
 
 function toast(msg) {
   const t = $('#toast');
-  t.textContent = msg; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 2600);
+  t.textContent = msg;
+  t.classList.add('on');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => t.classList.remove('on'), 2200);
+}
+function progress(frac) {
+  const p = $('#progress');
+  p.classList.toggle('on', frac < 1);
+  p.firstElementChild.style.width = `${Math.round(frac * 100)}%`;
 }
 
-// ---------- saved lines (this device only) ----------
-const key = () => `lines:${S.dateStr}`;
-function getLines() { try { return JSON.parse(localStorage.getItem(key())) || []; } catch { return []; } }
-function setLines(v) {
-  const raw = JSON.stringify(v);
-  try { localStorage.setItem(key(), raw); } catch {
-    D.clearCache(); // saved lines matter more than cached stats
-    try { localStorage.setItem(key(), raw); } catch { toast("Couldn't save on this device"); }
-  }
+function ring(p, side, big = false, label = '') {
+  const c = side === 'less' ? 'var(--less)' : 'var(--more)';
+  const size = big ? 112 : 46, r = big ? 46 : 18;
+  return `<div class="ring ${big ? 'big' : ''}" style="--p:0;--c:${c}" data-p="${p.toFixed(3)}">
+    <svg viewBox="0 0 ${size} ${size}"><circle class="bg" cx="${size / 2}" cy="${size / 2}" r="${r}"/><circle class="fg" cx="${size / 2}" cy="${size / 2}" r="${r}"/></svg>
+    <div><b>${Math.round(p * 100)}${big ? '%' : ''}</b>${label ? `<small>${label}</small>` : ''}</div></div>`;
 }
+// Animate rings from 0 to their value once they're on screen.
+function animateRings(root) {
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    root.querySelectorAll('.ring[data-p]').forEach(r => r.style.setProperty('--p', r.dataset.p));
+  }));
+}
+
+// ---------- device storage ----------
+const store = {
+  get(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } },
+  set(k, v) {
+    const raw = JSON.stringify(v);
+    try { localStorage.setItem(k, raw); } catch {
+      D.clearCache(); // saved picks matter more than cached stats
+      try { localStorage.setItem(k, raw); } catch { toast("Couldn't save on this device"); }
+    }
+  },
+};
+const kSlip = () => `slip:${S.dateStr}`;
+const kOverride = () => `pp:${S.dateStr}`;
+const kRecs = () => `recs:${S.dateStr}`;
+const getSlip = () => store.get(kSlip(), []);
+const setSlip = v => { store.set(kSlip(), v); updateBadge(); };
+const overrides = () => store.get(kOverride(), {});
 
 // ---------- loading ----------
 async function pool(items, n, fn) {
   const out = new Array(items.length);
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) { const k = i++; try { out[k] = await fn(items[k], k); } catch (e) { out[k] = null; } }
+    while (i < items.length) { const k = i++; try { out[k] = await fn(items[k], k); } catch { out[k] = null; } }
   }));
   return out;
 }
 
 async function loadSlate() {
   const d = new Date(); d.setDate(d.getDate() + S.dayOffset);
-  // ?date=YYYYMMDD opens a past slate (handy for checking results).
   const forced = new URLSearchParams(location.search).get('date');
   S.dateStr = /^\d{8}$/.test(forced || '') && S.dayOffset === 0 ? forced : D.ymd(d);
-  $('#games').innerHTML = '<div class="empty"><span class="spinner"></span></div>';
-  $('#ranked').innerHTML = '';
-  $('#scan').innerHTML = '';
+  S.items = []; S.proj = new Map(); S.gameSel = null; S.showAll = false;
+  freedCache.clear();
+  $('#games').innerHTML = '';
+  $('#hero').innerHTML = '';
+  $('#game-note').innerHTML = '';
+  $('#list').innerHTML = '<div class="skel"></div>'.repeat(6);
+  progress(0.05);
   try {
     const [games, inj, st] = await Promise.all([D.scoreboard(S.dateStr), D.injuries().catch(() => new Map()), D.standings().catch(() => null)]);
     S.games = games; S.injuries = inj; S.standings = st;
-  } catch (e) {
-    $('#games').innerHTML = `<div class="empty">Couldn't reach the data source. Check your connection and pull to refresh.</div>`;
+  } catch {
+    progress(1);
+    $('#list').innerHTML = `<div class="empty"><b>Can't reach the data</b>Check your connection and try again.</div>`;
     return;
   }
-  S.gameByTeam.clear();
-  for (const g of S.games) { S.gameByTeam.set(g.home.id, g); S.gameByTeam.set(g.away.id, g); }
+  S.gameByTeam.clear(); S.gameById.clear();
+  for (const g of S.games) { S.gameByTeam.set(g.home.id, g); S.gameByTeam.set(g.away.id, g); S.gameById.set(g.id, g); }
   renderGames();
-  const teamIds = [...S.gameByTeam.keys()];
-  const rosters = await pool(teamIds, 6, id => D.roster(id));
+  if (!S.games.length) {
+    progress(1);
+    $('#list').innerHTML = `<div class="empty"><b>No games</b>There are no NBA games on this day.</div>`;
+    return;
+  }
+  const rosters = await pool([...S.gameByTeam.keys()], 6, id => D.roster(id));
   S.players = rosters.flat().filter(Boolean);
   S.playerById = new Map(S.players.map(p => [p.id, p]));
-  D.news().then(n => { S.news = n; renderNews(); }).catch(() => renderNews());
-  renderNews();
-  await renderRanked();
-  renderLive();
+  D.news().then(n => { S.news = n; }).catch(() => {});
+  progress(0.2);
+  updateBadge();
+  await loadProps();
 }
 
-function renderGames() {
-  if (!S.games.length) { $('#games').innerHTML = '<div class="empty">No NBA games on this day.</div>'; return; }
-  $('#games').innerHTML = S.games.map(g => {
-    const live = g.state === 'in';
-    const time = g.state === 'pre'
-      ? new Date(g.date).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-      : esc(g.detail);
-    const line = g.total ? ` · O/U ${g.total}` : '';
-    const score = t => (g.state === 'pre' ? '' : `<span>${t.score ?? ''}</span>`);
-    return `<div class="game ${live ? 'live' : ''}">
-      <div class="tm"><span>${esc(g.away.abbr)}</span>${score(g.away)}</div>
-      <div class="tm"><span>@ ${esc(g.home.abbr)}</span>${score(g.home)}</div>
-      <div class="meta">${time}${g.state === 'pre' ? line : ''}</div>
-    </div>`;
-  }).join('');
+async function loadProps() {
+  const pre = S.games.filter(g => g.state === 'pre');
+  const lines = (await pool(pre, 4, g => D.propLines(g.id))).flat().filter(Boolean);
+  S.propsAt = Date.now();
+  // One line per player+stat: if a book lists alternates, keep the most balanced (main) line.
+  const byKey = new Map();
+  for (const l of lines) {
+    const p = S.playerById.get(l.athleteId);
+    if (!p) continue;
+    // PrizePicks sets standard lines near 50/50. Heavily lopsided book lines (like 0.5 blocks at -300)
+    // aren't on PrizePicks' standard board, so they'd show fake edges. Keep near-even lines only.
+    const fair = devigPower(l.over, l.under);
+    if (fair == null || fair < 0.36 || fair > 0.64) continue;
+    const it = { key: `${l.athleteId}|${l.stat}`, playerId: l.athleteId, name: p.name, teamId: p.teamId, gameId: l.eventId, stat: l.stat, bookLine: l.line, over: l.over, under: l.under };
+    const cur = byKey.get(it.key);
+    const balance = x => Math.abs(americanProb(x.over) - americanProb(x.under));
+    if (!cur || balance(it) < balance(cur)) byKey.set(it.key, it);
+  }
+  S.items = [...byKey.values()];
+  S.items.forEach(computeItem);
+  renderPicks();
+  // Then layer in the stats model, player by player.
+  const ids = [...new Set(S.items.map(i => i.playerId))];
+  let done = 0, pending = false;
+  await pool(ids, 6, async id => {
+    try { await projectPlayer(id); } catch {}
+    done++;
+    progress(0.2 + 0.8 * (done / ids.length));
+    S.items.filter(i => i.playerId === id).forEach(computeItem);
+    if (!pending) { pending = true; setTimeout(() => { pending = false; renderPicks(true); }, 500); }
+  });
+  progress(1);
+  renderPicks(true);
+  snapshotRecs();
 }
 
 // ---------- analysis ----------
@@ -101,25 +162,18 @@ function envFor(teamId) {
   const home = g.home.id === teamId;
   const oppId = home ? g.away.id : g.home.id;
   const st = S.standings?.byTeam || {};
-  const env = {
-    teamPPG: st[teamId]?.ppg, oppPAPG: st[oppId]?.papg, leaguePPG: S.standings?.leaguePPG,
-    absSpread: g.homeSpread != null ? Math.abs(g.homeSpread) : 0,
-  };
-  if (g.total && g.homeSpread != null) {
-    const mySpread = home ? g.homeSpread : -g.homeSpread;
-    env.impliedTeamPts = g.total / 2 - mySpread / 2;
-  }
+  const env = { teamPPG: st[teamId]?.ppg, oppPAPG: st[oppId]?.papg, leaguePPG: S.standings?.leaguePPG, absSpread: g.homeSpread != null ? Math.abs(g.homeSpread) : 0 };
+  if (g.total && g.homeSpread != null) env.impliedTeamPts = g.total / 2 - (home ? g.homeSpread : -g.homeSpread) / 2;
   return env;
 }
-
 function newsFor(playerId) {
   const p = S.playerById.get(playerId);
   return S.news.filter(a => a.athleteIds.includes(playerId) || (p && norm(a.text).includes(norm(p.name)))).map(a => a.text);
 }
 
-// Minutes left behind by teammates who are newly OUT (they were playing until recently).
+// Teammates newly OUT (they played in one of the team's last 2 games).
 const freedCache = new Map();
-async function freedMinutes(teamId, playerId) {
+async function freedFor(teamId, playerId) {
   const k = `${S.dateStr}:${teamId}`;
   if (!freedCache.has(k)) {
     freedCache.set(k, (async () => {
@@ -128,11 +182,8 @@ async function freedMinutes(teamId, playerId) {
       const recentTeam = teamDates.filter(d => Date.parse(d) < Date.parse(g.date)).slice(-2);
       const outs = S.players.filter(p => p.teamId === teamId && (S.injuries.get(p.id)?.status || '').toLowerCase() === 'out');
       const res = await pool(outs, 4, async p => {
-        const log = await D.gamelog(p.id);
-        const played = log.filter(x => x.min > 0);
+        const played = (await D.gamelog(p.id)).filter(x => x.min > 0);
         const last = played[played.length - 1];
-        // Only count players who appeared in one of the team's last 2 games:
-        // longer absences are already reflected in teammates' recent numbers.
         if (!last || !recentTeam.some(d => Math.abs(Date.parse(d) - Date.parse(last.date)) < 36 * 3600_000)) return null;
         const m = played.slice(-5).reduce((s, x) => s + x.min, 0) / Math.min(5, played.length);
         return m >= 15 ? { id: p.id, name: p.name, pos: p.pos, min: m, playedIds: new Set(played.map(x => x.eventId)), first: Date.parse(played[0].date) } : null;
@@ -140,392 +191,538 @@ async function freedMinutes(teamId, playerId) {
       return res.filter(Boolean);
     })());
   }
-  const list = await freedCache.get(k);
-  return list.filter(x => x.id !== playerId);
+  return (await freedCache.get(k)).filter(x => x.id !== playerId);
 }
 
-const projCache = new Map();
 async function projectPlayer(playerId) {
-  const k = `${S.dateStr}:${playerId}`;
-  if (projCache.has(k)) return projCache.get(k);
-  const p = (async () => {
-    const pl = S.playerById.get(playerId);
-    const g = S.gameByTeam.get(pl.teamId);
-    const [log, teamDates, freed] = await Promise.all([
-      D.gamelog(playerId),
-      D.teamGameDates(pl.teamId).catch(() => []),
-      freedMinutes(pl.teamId, playerId).catch(() => []),
-    ]);
-    let without = null;
-    if (freed.length) {
-      // Past games (after each teammate first appeared, so trades don't count) where they sat.
-      const satOut = (t, gm) => Date.parse(gm.date) > t.first && !t.playedIds.has(gm.eventId);
-      let group = freed;
-      let ids = log.filter(gm => group.every(t => satOut(t, gm))).map(gm => gm.eventId);
-      if (ids.length < 3 && freed.length > 1) {
-        // Not enough games with all of them out: fall back to the biggest absence.
-        group = [freed.reduce((a, b) => (b.min > a.min ? b : a))];
-        ids = log.filter(gm => satOut(group[0], gm)).map(gm => gm.eventId);
-      }
-      const posLetter = x => (x || '').replace(/^[PS]/, '').charAt(0); // PG/SG -> G, SF/PF -> F
-      const same = freed.filter(t => posLetter(t.pos) && posLetter(t.pos) === posLetter(pl.pos)).reduce((s, x) => s + x.min, 0);
-      without = { names: group.map(t => t.name), minutes: freed.reduce((s, x) => s + x.min, 0), sameMinutes: same, eventIds: new Set(ids) };
+  if (S.proj.has(playerId)) return S.proj.get(playerId);
+  const pl = S.playerById.get(playerId);
+  const g = S.gameByTeam.get(pl.teamId);
+  const [log, teamDates, freed] = await Promise.all([
+    D.gamelog(playerId),
+    D.teamGameDates(pl.teamId).catch(() => []),
+    freedFor(pl.teamId, playerId).catch(() => []),
+  ]);
+  let without = null;
+  if (freed.length) {
+    // Past games (after each teammate first appeared, so trades don't count) where they sat.
+    const satOut = (t, gm) => Date.parse(gm.date) > t.first && !t.playedIds.has(gm.eventId);
+    let group = freed;
+    let ids = log.filter(gm => group.every(t => satOut(t, gm))).map(gm => gm.eventId);
+    if (ids.length < 3 && freed.length > 1) {
+      group = [freed.reduce((a, b) => (b.min > a.min ? b : a))];
+      ids = log.filter(gm => satOut(group[0], gm)).map(gm => gm.eventId);
     }
-    return project({
-      log, gameDate: g.date, injury: S.injuries.get(playerId), newsTexts: newsFor(playerId),
-      env: envFor(pl.teamId), without, teamGameDates: teamDates,
-    });
-  })();
-  projCache.set(k, p);
-  p.catch(() => projCache.delete(k));
-  return p;
-}
-
-function tier(prob) { return prob >= BREAKEVEN.power2 ? 'good' : prob >= BREAKEVEN.flex ? 'ok' : 'meh'; }
-function oppOf(teamId) {
-  const g = S.gameByTeam.get(teamId);
-  if (!g) return '';
-  return g.home.id === teamId ? `vs ${g.away.abbr}` : `@ ${g.home.abbr}`;
-}
-function teamAbbr(teamId) {
-  const g = S.gameByTeam.get(teamId);
-  if (!g) return '';
-  return g.home.id === teamId ? g.home.abbr : g.away.abbr;
-}
-
-// ---------- ranked list ----------
-async function analyzeLines() {
-  const lines = getLines();
-  return Promise.all(lines.map(async l => {
-    if (!S.playerById.has(l.playerId)) return { l, err: 'Player is not on this slate.' };
-    try {
-      const proj = await projectPlayer(l.playerId);
-      if (!proj.ok) return { l, proj, err: proj.reason };
-      return { l, proj, ev: evaluate(proj, l.stat, l.line) };
-    } catch (e) { return { l, err: "Couldn't load this player's stats." }; }
-  }));
-}
-
-async function renderRanked() {
-  const lines = getLines();
-  if (!lines.length) {
-    $('#ranked').innerHTML = `<div class="empty">Add the lines you see in PrizePicks above. They'll be ranked here by chance to hit.</div>`;
-    return;
+    const posLetter = x => (x || '').replace(/^[PS]/, '').charAt(0);
+    const same = freed.filter(t => posLetter(t.pos) && posLetter(t.pos) === posLetter(pl.pos)).reduce((s, x) => s + x.min, 0);
+    without = { names: group.map(t => t.name), minutes: freed.reduce((s, x) => s + x.min, 0), sameMinutes: same, eventIds: new Set(ids) };
   }
-  $('#ranked').innerHTML = '<div class="empty"><span class="spinner"></span> Crunching numbers…</div>';
-  const rows = await analyzeLines();
-  rows.sort((a, b) => (b.ev?.prob ?? -1) - (a.ev?.prob ?? -1));
-  // Remember the app's pregame call for each line, so the record can grade it later.
-  const saved = getLines();
-  let changed = false;
-  for (const r of rows) {
-    const g = S.gameByTeam.get(r.l.teamId);
-    const x = saved.find(y => y.id === r.l.id);
-    if (r.ev && x && g?.state === 'pre' && !x.result) { x.pick = r.ev.pick; x.prob = r.ev.prob; changed = true; }
-  }
-  if (changed) setLines(saved);
-  $('#ranked').innerHTML = rows.map(cardHTML).join('');
-}
-
-function flagHTML(f) {
-  const bad = ['OUT', 'DOUBTFUL', 'REST RISK'].includes(f);
-  return `<span class="flag ${bad ? 'bad' : ''}">${esc(f)}</span>`;
-}
-
-function barsHTML(ev) {
-  const vals = ev.last10;
-  const max = Math.max(ev.line * 1.4, ...vals.map(x => x.v), 1);
-  const y = ev.line / max * 100;
-  return `<div class="bars" aria-label="Last ${vals.length} games">
-    ${vals.map(x => `<div class="b ${x.v > ev.line ? 'over' : ''}" style="height:${Math.max(2, x.v / max * 100)}%"><span>${Math.round(x.v * 10) / 10}</span><i>${esc(x.opp || '')}</i></div>`).join('')}
-    <div class="ln" style="bottom:${y}%"></div>
-  </div>`;
-}
-
-function cardHTML({ l, proj, ev, err }) {
-  const pl = S.playerById.get(l.playerId);
-  const head = `<img class="avatar" src="${esc(pl?.headshot || '')}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`;
-  const who = `<div class="name">${esc(l.playerName)}</div><div class="sub">${esc(teamAbbr(l.teamId))} ${esc(oppOf(l.teamId))} · ${esc(STATS[l.stat].label)} <b>${l.line}</b></div>`;
-  if (!ev) {
-    return `<div class="pick" data-id="${l.id}"><div class="pick-main">${head}<div>${who}<div class="flags">${(proj?.flags || []).map(flagHTML).join('')}</div></div><div class="prob"><span class="sub">${esc(err)}</span></div></div>
-      <div class="detail"><div class="actions"><button data-act="remove">Remove</button></div></div></div>`;
-  }
-  const open = S.openCards.has(l.id);
-  const flags = [...proj.flags.map(flagHTML), `<span class="flag conf">${ev.confidence} confidence</span>`].join('');
-  const envNote = ev.envF > 1.02 ? `Good scoring spot (environment ×${ev.envF.toFixed(2)}).` : ev.envF < 0.98 ? `Tougher spot (environment ×${ev.envF.toFixed(2)}).` : 'Neutral matchup environment.';
-  return `<div class="pick ${tier(ev.prob)}" data-id="${l.id}">
-    <div class="pick-main">${head}<div>${who}<div class="flags">${flags}</div></div>
-      <div class="prob"><div class="pct">${pct(ev.prob)}</div><span class="side ${ev.pick}">${ev.pick.toUpperCase()}</span></div>
-    </div>
-    <div class="detail" ${open ? '' : 'hidden'}>
-      <div class="kv">
-        <div><span>Projection</span><b>${ev.mu.toFixed(1)}</b></div>
-        <div><span>Minutes</span><b>${proj.projMin.toFixed(1)}</b></div>
-        <div><span>Last 15 over</span><b>${ev.hits}/${ev.n}</b></div>
-        <div><span>More</span><b>${pct(ev.over)}</b></div>
-        <div><span>Less</span><b>${pct(ev.under)}</b></div>
-        <div><span>Edge vs Flex</span><b>${ev.edgeFlex >= 0 ? '+' : ''}${(ev.edgeFlex * 100).toFixed(1)}</b></div>
-      </div>
-      ${barsHTML(ev)}
-      <ul class="notes">${[...proj.notes, ...ev.luckNotes, envNote].map(n => `<li>${esc(n)}</li>`).join('')}${ev.push > 0.02 ? `<li>Whole-number line: ${pct(ev.push)} chance of landing exactly on it.</li>` : ''}</ul>
-      <div class="actions">
-        <button data-act="track" class="${l.tracked ? 'tracked' : ''}">${l.tracked ? '★ Tracking live' : '☆ Track live'}</button>
-        <button data-act="remove">Remove</button>
-      </div>
-    </div>
-  </div>`;
-}
-
-$('#ranked').addEventListener('click', e => {
-  const card = e.target.closest('.pick');
-  if (!card) return;
-  const id = card.dataset.id;
-  const act = e.target.closest('[data-act]')?.dataset.act;
-  if (act === 'remove') {
-    setLines(getLines().filter(l => l.id !== id));
-    card.remove();
-    if (!getLines().length) renderRanked();
-    renderLive();
-    return;
-  }
-  if (act === 'track') {
-    const lines = getLines();
-    const l = lines.find(x => x.id === id);
-    l.tracked = !l.tracked; setLines(lines);
-    const b = e.target.closest('button');
-    b.classList.toggle('tracked', l.tracked);
-    b.textContent = l.tracked ? '★ Tracking live' : '☆ Track live';
-    toast(l.tracked ? 'Added to Live' : 'Removed from Live');
-    renderLive();
-    return;
-  }
-  const det = card.querySelector('.detail');
-  if (!det) return;
-  det.hidden = !det.hidden;
-  det.hidden ? S.openCards.delete(id) : S.openCards.add(id);
-});
-
-// ---------- adding lines ----------
-function fillStats() {
-  $('#stat-select').innerHTML = Object.entries(STATS).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join('');
-}
-
-function searchPlayers(q) {
-  const n = norm(q);
-  if (n.length < 2) return [];
-  const parts = n.split(' ');
-  return S.players
-    .map(p => {
-      const name = norm(p.name);
-      let score = 0;
-      if (name.startsWith(n)) score = 3;
-      else if (name.split(' ').some(w => w.startsWith(n))) score = 2;
-      else if (parts.every(w => name.includes(w))) score = 1;
-      return { p, score };
-    })
-    .filter(x => x.score)
-    .sort((a, b) => b.score - a.score || a.p.name.localeCompare(b.p.name))
-    .slice(0, 8)
-    .map(x => x.p);
-}
-
-let hl = -1;
-$('#player-input').addEventListener('input', e => {
-  S.selected = null;
-  $('#quick-proj').hidden = true;
-  const res = searchPlayers(e.target.value);
-  const ul = $('#player-results');
-  hl = -1;
-  if (!res.length) { ul.hidden = true; return; }
-  ul.innerHTML = res.map(p => {
-    const inj = S.injuries.get(p.id);
-    return `<li data-id="${p.id}"><span>${esc(p.name)}</span><span class="sub">${esc(teamAbbr(p.teamId))} ${esc(p.pos)}${inj ? ` · ${esc(inj.status)}` : ''}</span></li>`;
-  }).join('');
-  ul.hidden = false;
-});
-$('#player-input').addEventListener('keydown', e => {
-  const items = [...$('#player-results').querySelectorAll('li')];
-  if (!items.length || $('#player-results').hidden) return;
-  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-    e.preventDefault();
-    hl = (hl + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
-    items.forEach((li, i) => li.classList.toggle('hl', i === hl));
-  } else if (e.key === 'Enter') {
-    e.preventDefault();
-    choosePlayer((items[hl] || items[0]).dataset.id);
-  }
-});
-$('#player-results').addEventListener('click', e => {
-  const li = e.target.closest('li');
-  if (li) choosePlayer(li.dataset.id);
-});
-document.addEventListener('click', e => { if (!e.target.closest('.player-field')) $('#player-results').hidden = true; });
-
-async function choosePlayer(id) {
-  const p = S.playerById.get(id);
-  S.selected = p;
-  $('#player-input').value = p.name;
-  $('#player-results').hidden = true;
-  const qp = $('#quick-proj');
-  qp.hidden = false;
-  qp.innerHTML = '<span class="spinner"></span>';
-  try {
-    const proj = await projectPlayer(id);
-    if (S.selected?.id !== id) return;
-    if (!proj.ok) { qp.innerHTML = `<span class="small muted">${esc(proj.reason)}</span>`; return; }
-    const show = ['pts', 'reb', 'ast', 'pra', 'fg3m', 'fantasy'];
-    qp.innerHTML = `<span class="small muted" style="width:100%">Projected tonight (${proj.projMin.toFixed(0)} min). Tap one to pick that stat:</span>` +
-      show.map(k => `<button class="chip" data-stat="${k}">${esc(STATS[k].label)} <b>${evaluate(proj, k, 0.5).mu.toFixed(1)}</b></button>`).join('');
-  } catch { qp.innerHTML = `<span class="small muted">Couldn't load stats for this player.</span>`; }
-  $('#line-input').focus();
-}
-$('#quick-proj').addEventListener('click', e => {
-  const b = e.target.closest('[data-stat]');
-  if (!b) return;
-  $('#stat-select').value = b.dataset.stat;
-  $('#line-input').focus();
-});
-
-function addLine(p, stat, line) {
-  const lines = getLines();
-  const dupe = lines.find(l => l.playerId === p.id && l.stat === stat);
-  if (dupe) dupe.line = line;
-  else lines.push({ id: crypto.randomUUID?.() || String(Math.random()).slice(2), playerId: p.id, playerName: p.name, teamId: p.teamId, gameId: S.gameByTeam.get(p.teamId)?.id, stat, line, tracked: false });
-  setLines(lines);
-}
-
-$('#add-btn').addEventListener('click', async () => {
-  const p = S.selected;
-  const line = parseFloat($('#line-input').value);
-  if (!p) return toast('Pick a player from the list first');
-  if (!(line >= 0)) return toast('Enter the line from PrizePicks');
-  addLine(p, $('#stat-select').value, line);
-  $('#line-input').value = '';
-  $('#player-input').value = '';
-  $('#quick-proj').hidden = true;
-  S.selected = null;
-  await renderRanked();
-  toast('Line added');
-});
-$('#line-input').addEventListener('keydown', e => { if (e.key === 'Enter') $('#add-btn').click(); });
-
-// Paste parser: "Player Name 24.5 points", "Player - PRA 30.5", "Player, 3PM, 2.5"
-const ALIASES = [
-  ['pra', ['pts+rebs+asts', 'pts + rebs + asts', 'points rebounds assists', 'p+r+a', 'pra']],
-  ['pr', ['pts+rebs', 'pts + rebs', 'points rebounds', 'p+r', 'pr']],
-  ['pa', ['pts+asts', 'pts + asts', 'points assists', 'p+a', 'pa']],
-  ['ra', ['rebs+asts', 'rebs + asts', 'rebounds assists', 'r+a', 'ra']],
-  ['bs', ['blks+stls', 'blks + stls', 'blocks steals', 'stocks', 'b+s']],
-  ['fantasy', ['fantasy score', 'fantasy', 'fpts', 'fs']],
-  ['fg3m', ['3-pt made', '3pt made', '3-pointers made', '3 pointers made', 'threes', '3pm', '3s']],
-  ['fga', ['fg attempted', 'field goals attempted', 'fga']],
-  ['ftm', ['free throws made', 'ftm']],
-  ['pts', ['points', 'pts', 'pt']],
-  ['reb', ['rebounds', 'rebs', 'reb']],
-  ['ast', ['assists', 'asts', 'ast']],
-  ['stl', ['steals', 'stl']],
-  ['blk', ['blocked shots', 'blocks', 'blk']],
-  ['to', ['turnovers', 'to']],
-];
-
-function parseLine(text) {
-  let t = ` ${text.toLowerCase()} `;
-  let stat = null;
-  outer: for (const [k, al] of ALIASES) {
-    for (const a of al) {
-      const re = new RegExp(`(^|[^a-z0-9])${a.replace(/[+]/g, '\\+').replace(/ /g, '\\s*')}(?=[^a-z0-9]|$)`);
-      if (re.test(t)) { stat = k; t = t.replace(re, '$1 '); break outer; }
-    }
-  }
-  if (!stat) return { err: 'no stat' };
-  const num = t.match(/(\d+(?:\.\d+)?)/); // stat text is removed first, so "3PM" can't be read as the line
-  if (!num) return { err: 'no line' };
-  const words = norm(t.replace(num[1], ' ').replace(/\b(more|less|over|under)\b/g, ' ')).split(' ').filter(w => w.length > 1);
-  if (!words.length) return { err: 'no player' };
-  let best = null, bestScore = 0;
-  for (const p of S.players) {
-    const nameWords = norm(p.name).split(' ');
-    const hits = words.filter(w => nameWords.includes(w)).length;
-    // The last name must match, so "Nikola X" never lands on a different Nikola.
-    const lastOk = words.includes(nameWords[nameWords.length - 1]) || words.includes(nameWords[1]);
-    const score = lastOk ? hits / Math.max(words.length, nameWords.length) : 0;
-    if (score > bestScore) { best = p; bestScore = score; }
-  }
-  return bestScore >= 0.5 ? { p: best, stat, line: parseFloat(num[1]) } : { err: 'not on slate' };
-}
-
-$('#paste-btn').addEventListener('click', async () => {
-  const rows = $('#paste-input').value.split('\n').map(s => s.trim()).filter(Boolean);
-  let ok = 0; const bad = [];
-  for (const r of rows) {
-    const x = parseLine(r);
-    if (x.p) { addLine(x.p, x.stat, x.line); ok++; } else bad.push({ r, why: x.err });
-  }
-  const why = { 'no stat': 'no stat found', 'no line': 'no line number', 'no player': 'no player name', 'not on slate': 'player not in tonight\'s games' };
-  $('#paste-msg').textContent = `Added ${ok}.` + (bad.length ? ` Skipped: ${bad.slice(0, 3).map(b => `${b.r} (${why[b.why]})`).join('; ')}${bad.length > 3 ? '…' : ''}` : '');
-  $('#paste-input').value = bad.map(b => b.r).join('\n');
-  if (ok) await renderRanked();
-});
-
-$('#clear-btn').addEventListener('click', () => {
-  if (!getLines().length) return;
-  if (!confirm("Clear all of today's lines?")) return;
-  setLines([]); renderRanked(); renderLive();
-});
-
-// ---------- projections scan ----------
-$('#scan-btn').addEventListener('click', async () => {
-  const btn = $('#scan-btn');
-  btn.disabled = true;
-  const box = $('#scan');
-  box.innerHTML = '<div class="progress"><div></div></div>';
-  const bar = box.querySelector('.progress div');
-  const cand = S.players.filter(p => (S.injuries.get(p.id)?.status || '').toLowerCase() !== 'out');
-  let done = 0;
-  const rows = await pool(cand, 6, async p => {
-    const proj = await projectPlayer(p.id);
-    bar.style.width = `${(++done / cand.length) * 100}%`;
-    if (!proj.ok || proj.projMin < 16) return null;
-    const m = k => evaluate(proj, k, 0.5).mu;
-    return { p, proj, pts: m('pts'), reb: m('reb'), ast: m('ast'), pra: m('pra'), fg3m: m('fg3m') };
+  const proj = project({
+    log, gameDate: g.date, injury: S.injuries.get(playerId), newsTexts: newsFor(playerId),
+    env: envFor(pl.teamId), without, teamGameDates: teamDates,
   });
-  const list = rows.filter(Boolean).sort((a, b) => b.pra - a.pra);
-  box.innerHTML = list.length ? `<div class="scan-wrap"><table class="scan-table">
-    <thead><tr><th>Player</th><th>MIN</th><th>PTS</th><th>REB</th><th>AST</th><th>PRA</th><th>3PM</th></tr></thead>
-    <tbody>${list.map(r => `<tr data-id="${r.p.id}"><td>${esc(r.p.name)} <span class="tm">${esc(teamAbbr(r.p.teamId))}${r.proj.flags.length ? ' · ' + esc(r.proj.flags[0]) : ''}</span></td>
-      <td>${r.proj.projMin.toFixed(0)}</td><td>${r.pts.toFixed(1)}</td><td>${r.reb.toFixed(1)}</td><td>${r.ast.toFixed(1)}</td><td>${r.pra.toFixed(1)}</td><td>${r.fg3m.toFixed(1)}</td></tr>`).join('')}</tbody>
-  </table></div>` : '<div class="empty">No projections available for this slate yet.</div>';
-  btn.disabled = false; btn.textContent = 'Refresh';
-});
-$('#scan').addEventListener('click', e => {
-  const tr = e.target.closest('tr[data-id]');
-  if (!tr) return;
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-  choosePlayer(tr.dataset.id);
+  S.proj.set(playerId, proj);
+  return proj;
+}
+
+// The core calculation for one pick: fair sportsbook probability + stats model, blended.
+function computeItem(it) {
+  const line = it.manual ? it.line : (overrides()[it.key] ?? it.bookLine);
+  it.line = line;
+  const proj = S.proj.get(it.playerId);
+  it.out = !!proj?.out;
+  const cont = !!STATS[it.stat].continuous;
+  let ev = null, pModel = null;
+  if (proj?.ok) {
+    ev = evaluate(proj, it.stat, line);
+    pModel = ev.over / Math.max(1e-9, ev.over + ev.under); // ties are voided on PrizePicks
+  }
+  let pMarket = null;
+  if (it.over != null) {
+    const fair = devigPower(it.over, it.under);
+    if (Math.abs(line - it.bookLine) < 1e-9) pMarket = fair;
+    else {
+      const base = proj?.ok ? evaluate(proj, it.stat, it.bookLine) : { mu: it.bookLine, sigma: Math.max(1, Math.sqrt(it.bookLine) * 1.4) };
+      pMarket = marketAtLine(it.bookLine, fair, line, base, cont);
+    }
+  }
+  let pOver = null;
+  if (pMarket != null && pModel != null) pOver = blend(pMarket, pModel);
+  else if (pMarket != null) pOver = pMarket;
+  else if (pModel != null) pOver = blend(null, pModel);
+  it.pMarket = pMarket; it.pModel = pModel; it.ev = ev; it.proj = proj;
+  if (pOver == null) { it.prob = null; return it; }
+  it.pick = pOver >= 0.5 ? 'more' : 'less';
+  it.prob = Math.max(pOver, 1 - pOver);
+  it.edge = it.prob - BEST_BREAKEVEN;
+  return it;
+}
+
+// Save the app's top calls for games that haven't started, so the Record tab can grade them.
+function snapshotRecs() {
+  const recs = store.get(kRecs(), []);
+  const keep = recs.filter(r => S.gameById.get(r.gameId)?.state !== 'pre');
+  const fresh = S.items
+    .filter(i => i.prob != null && i.edge > 0 && !i.out && i.pMarket != null && S.gameById.get(i.gameId)?.state === 'pre')
+    .sort((a, b) => b.prob - a.prob).slice(0, 15)
+    .map(i => ({ key: i.key, playerId: i.playerId, name: i.name, gameId: i.gameId, stat: i.stat, line: i.line, pick: i.pick, prob: i.prob }));
+  store.set(kRecs(), [...keep, ...fresh.filter(f => !keep.some(k => k.key === f.key))]);
+}
+
+// ---------- picks screen ----------
+const teamAbbr = id => { const g = S.gameByTeam.get(id); return g ? (g.home.id === id ? g.home.abbr : g.away.abbr) : ''; };
+const oppOf = id => { const g = S.gameByTeam.get(id); return g ? (g.home.id === id ? `vs ${g.away.abbr}` : `@ ${g.home.abbr}`) : ''; };
+
+function renderGames() {
+  $('#games').innerHTML = S.games.map(g => {
+    const t = g.state === 'pre' ? timeOf(g.date) : esc(g.detail);
+    const score = side => (g.state === 'pre' ? '' : ` ${side.score ?? ''}`);
+    return `<button class="game ${g.state === 'in' ? 'live' : ''} ${S.gameSel === g.id ? 'sel' : ''}" data-game="${g.id}">
+      <div><b>${esc(g.away.abbr)}</b>${score(g.away)} <span class="muted">@</span> <b>${esc(g.home.abbr)}</b>${score(g.home)}</div>
+      <div class="t">${t}</div></button>`;
+  }).join('');
+}
+$('#games').addEventListener('click', e => {
+  const b = e.target.closest('[data-game]');
+  if (!b) return;
+  S.gameSel = S.gameSel === b.dataset.game ? null : b.dataset.game;
+  renderGames();
+  renderPicks();
 });
 
-// ---------- live tracking ----------
+function renderChips() {
+  $('#chips').innerHTML = CHIPS.map(([k, l]) => `<button class="chip ${S.filter === k ? 'on' : ''}" data-f="${k}">${l}</button>`).join('');
+}
+$('#chips').addEventListener('click', e => {
+  const b = e.target.closest('[data-f]');
+  if (!b) return;
+  S.filter = b.dataset.f; S.showAll = false;
+  renderPicks();
+});
+$('#search').addEventListener('input', e => { S.query = e.target.value; S.showAll = false; renderPicks(); });
+
+function statusWord(st) {
+  const s = (st || '').toLowerCase();
+  return s === 'out' ? 'Out' : s === 'doubtful' ? 'Doubtful' : s === 'questionable' ? 'Questionable' : s === 'day-to-day' ? 'Day-to-day' : st;
+}
+
+// Injury notes for the selected game, written in our own words.
+function renderGameNote() {
+  const g = S.gameById.get(S.gameSel);
+  if (!g) { $('#game-note').innerHTML = ''; return; }
+  const rows = [];
+  for (const t of [g.away, g.home]) {
+    for (const p of S.players.filter(x => x.teamId === t.id)) {
+      const inj = S.injuries.get(p.id);
+      if (!inj) continue;
+      const tags = interpretNotes([inj.short]);
+      const extra = timeline(inj.short) || (tags.has('restriction') ? 'Possible minutes limit' : tags.has('returning') ? 'Return expected soon' : '');
+      rows.push(`<div class="inj"><span>${esc(t.abbr)} · ${esc(p.name)}</span><span><span class="${inj.status.toLowerCase() === 'out' ? 'out' : ''}">${esc(statusWord(inj.status))}</span>${extra ? ` · ${esc(extra)}` : ''}</span></div>`);
+    }
+  }
+  const odds = g.total ? ` · Total ${g.total}${g.homeSpread != null ? `, ${g.home.abbr} ${g.homeSpread > 0 ? '+' : ''}${g.homeSpread}` : ''}` : '';
+  $('#game-note').innerHTML = `<div class="note-card"><h3>${esc(g.away.abbr)} @ ${esc(g.home.abbr)}${esc(odds)}</h3>${rows.join('') || '<div class="muted">No injuries listed.</div>'}</div>`;
+}
+
+function visibleItems() {
+  const q = norm(S.query);
+  return S.items
+    .filter(i => i.prob != null && !i.out)
+    .filter(i => S.filter === 'all' || i.stat === S.filter)
+    .filter(i => !S.gameSel || i.gameId === S.gameSel)
+    .filter(i => !q || norm(i.name).includes(q))
+    .sort((a, b) => b.prob - a.prob);
+}
+
+function renderHero() {
+  const candidates = S.items.filter(i => i.prob != null && !i.out && i.edge > 0 && i.pMarket != null && S.gameById.get(i.gameId)?.state === 'pre');
+  const best = bestEntry(candidates);
+  if (!best || best.ev <= 1) {
+    $('#hero').innerHTML = S.items.length ? `<div class="hero"><div class="eyebrow">Best entry</div><div class="headline"><h2>Nothing clears break-even yet</h2></div><div class="muted small">No combination of tonight's picks has a positive expected return right now. Lines move during the day, so check back.</div></div>` : '';
+    return;
+  }
+  // A lower-variance option: the best Flex entry, since Power pays nothing if one pick misses.
+  let safer = null;
+  if (best.kind === 'power') {
+    const chosen = diversify(candidates);
+    for (const b of BREAKEVENS.filter(x => x.kind === 'flex' && x.n <= chosen.length)) {
+      const ev = entryEV(chosen.slice(0, b.n).map(l => l.prob), b.pays);
+      if (ev > 1 && (!safer || ev > safer.ev)) safer = { ...b, ev };
+    }
+  }
+  const sig = `${best.label}|${best.legs.map(l => l.key + l.pick).join()}|${Math.round(best.ev * 100)}`;
+  if ($('#hero').dataset.sig === sig) return;
+  $('#hero').dataset.sig = sig;
+  $('#hero').innerHTML = `<div class="hero">
+    <div class="eyebrow">Best entry tonight · estimate</div>
+    <div class="headline"><h2>${esc(best.label)}</h2><div class="ev">+${Math.round((best.ev - 1) * 100)}%<small>exp. return</small></div></div>
+    ${best.legs.map(l => `<div class="leg" data-key="${l.key}"><span class="side ${l.pick}">${l.pick === 'more' ? 'MORE' : 'LESS'}</span><span class="nm">${esc(l.name)} <span>${fmtLine(l.line)} ${SHORT[l.stat]}</span></span><span class="pc">${pct(l.prob)}</span></div>`).join('')}
+    ${safer ? `<div class="muted small" style="margin-top:8px">Lower risk: play the top ${safer.n} as a ${esc(safer.label)} (+${Math.round((safer.ev - 1) * 100)}%). Flex still pays when one pick misses.</div>` : ''}
+    <button class="cta" id="add-best" data-keys="${best.legs.map(l => l.key).join(',')}">Add all ${best.legs.length} to slip</button>
+  </div>`;
+}
+$('#hero').addEventListener('click', e => {
+  const add = e.target.closest('#add-best');
+  if (add) {
+    const slip = getSlip();
+    let n = 0;
+    for (const k of add.dataset.keys.split(',')) {
+      const it = S.items.find(i => i.key === k);
+      if (it && !slip.some(s => s.key === k)) { slip.push(slipEntry(it)); n++; }
+    }
+    setSlip(slip);
+    toast(n ? `Added ${n} to your slip` : 'Already on your slip');
+    return;
+  }
+  const leg = e.target.closest('[data-key]');
+  if (leg) openPick(leg.dataset.key);
+});
+
+function rowHTML(i, idx) {
+  const p = S.playerById.get(i.playerId);
+  const inj = S.injuries.get(i.playerId);
+  const flags = i.proj?.flags || [];
+  const tag = inj ? `<span class="tag ${/doubt/i.test(inj.status) ? 'bad' : ''}">${esc(statusWord(inj.status))}</span>`
+    : flags.includes('RETURNING') || flags.includes('RAMPING') ? '<span class="tag">Returning</span>'
+    : flags.includes('MIN LIMIT') ? '<span class="tag">Min limit</span>'
+    : flags.includes('TEAMMATE OUT') ? '<span class="tag">Teammate out</span>' : '';
+  const changed = Math.abs(i.line - i.bookLine) > 1e-9 ? ' ✎' : '';
+  return `<button class="row ${i.edge < 0 ? 'below' : ''}" style="--i:${Math.min(idx, 14)}" data-key="${i.key}">
+    <img class="av" src="${esc(p?.headshot || '')}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
+    <div class="who"><div class="nm">${esc(i.name)}${tag}</div><div class="ln"><b>${fmtLine(i.line)}${changed}</b> ${SHORT[i.stat]} · ${esc(teamAbbr(i.teamId))} ${esc(oppOf(i.teamId))}</div></div>
+    <div class="prob"><span class="side ${i.pick}">${i.pick === 'more' ? 'MORE' : 'LESS'}</span>${ring(i.prob, i.pick)}</div>
+  </button>`;
+}
+
+let lastListSig = '';
+function renderPicks(quiet = false) {
+  renderChips();
+  renderGameNote();
+  renderHero();
+  const list = $('#list');
+  if (!S.items.length) {
+    lastListSig = '';
+    const noneYet = S.games.some(g => g.state === 'pre');
+    list.innerHTML = noneYet
+      ? `<div class="empty"><b>Lines aren't posted yet</b>Sportsbooks usually post player props on game day. You can still search a player above and price your own line.</div>`
+      : `<div class="empty"><b>Tonight's games have started</b>Follow your picks in the Slip tab.</div>`;
+    renderSearchExtras(list);
+    return;
+  }
+  const items = visibleItems();
+  const shown = S.showAll ? items : items.slice(0, 40);
+  const sig = `${S.filter}|${S.gameSel}|${S.query}|` + shown.map(i => `${i.key}:${i.pick}:${Math.round(i.prob * 100)}:${i.line}`).join('|');
+  if (quiet && sig === lastListSig) return;
+  lastListSig = sig;
+  list.innerHTML = shown.map(rowHTML).join('') +
+    (items.length > shown.length ? `<button class="cta ghost" id="more-btn">Show all ${items.length}</button>` : '') +
+    (!items.length ? `<div class="empty"><b>No matches</b>Try another stat or player.</div>` : '');
+  renderSearchExtras(list);
+  animateRings(list);
+}
+
+// Players matching the search with no sportsbook line can still be priced against your own line.
+function renderSearchExtras(list) {
+  const q = norm(S.query);
+  if (q.length < 2) return;
+  const onBoard = new Set(S.items.map(i => i.playerId));
+  const extra = S.players.filter(p => !onBoard.has(p.id) && norm(p.name).includes(q)).slice(0, 6);
+  if (!extra.length) return;
+  list.insertAdjacentHTML('beforeend', `<div class="section-t">No sportsbook line</div>` + extra.map((p, i) => `
+    <button class="row" style="--i:${i}" data-player="${p.id}">
+      <img class="av" src="${esc(p.headshot)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
+      <div class="who"><div class="nm">${esc(p.name)}</div><div class="ln">${esc(teamAbbr(p.teamId))} ${esc(oppOf(p.teamId))} · Enter your PrizePicks line</div></div>
+      <div class="prob"><span class="muted" style="font-size:22px">›</span></div></button>`).join(''));
+}
+
+$('#list').addEventListener('click', e => {
+  if (e.target.closest('#more-btn')) { S.showAll = true; renderPicks(); return; }
+  const r = e.target.closest('[data-key]');
+  if (r) return openPick(r.dataset.key);
+  const m = e.target.closest('[data-player]');
+  if (m) openManual(m.dataset.player);
+});
+
+// ---------- detail sheet ----------
+function openSheet(html) {
+  $('#sheet-body').innerHTML = html;
+  $('#scrim').hidden = false;
+  $('#sheet').scrollTop = 0;
+  requestAnimationFrame(() => { $('#scrim').classList.add('on'); $('#sheet').classList.add('on'); });
+  $('#sheet').setAttribute('aria-hidden', 'false');
+  animateRings($('#sheet'));
+}
+function closeSheet() {
+  $('#scrim').classList.remove('on');
+  $('#sheet').classList.remove('on');
+  $('#sheet').setAttribute('aria-hidden', 'true');
+  setTimeout(() => { if (!$('#sheet').classList.contains('on')) $('#scrim').hidden = true; }, 320);
+  S.sheet = null;
+}
+$('#scrim').addEventListener('click', closeSheet);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+
+// Swipe the sheet down to close it.
+(() => {
+  const sh = $('#sheet');
+  let y0 = null, dy = 0;
+  sh.addEventListener('touchstart', e => { if (sh.scrollTop <= 0) { y0 = e.touches[0].clientY; dy = 0; } }, { passive: true });
+  sh.addEventListener('touchmove', e => {
+    if (y0 == null) return;
+    dy = Math.max(0, e.touches[0].clientY - y0);
+    if (dy > 0) { sh.style.transition = 'none'; sh.style.transform = `translateY(${dy}px)`; }
+  }, { passive: true });
+  sh.addEventListener('touchend', () => {
+    if (y0 == null) return;
+    sh.style.transition = ''; sh.style.transform = '';
+    if (dy > 110) closeSheet();
+    y0 = null;
+  });
+})();
+
+function slipEntry(i) {
+  return { key: i.key, playerId: i.playerId, name: i.name, teamId: i.teamId, gameId: i.gameId, stat: i.stat, line: i.line, pick: i.pick, prob: i.prob };
+}
+
+function barsHTML(i) {
+  const games = (i.proj?.played || []).slice(-10);
+  if (!games.length) return '';
+  const vals = games.map(g => ({ v: statValue(g, i.stat), opp: g.oppAbbr }));
+  const max = Math.max(i.line * 1.35, ...vals.map(x => x.v), 1);
+  const hits = vals.filter(x => x.v > i.line).length;
+  return `<div class="section-t">Last ${vals.length} games · over ${fmtLine(i.line)} in ${hits}</div>
+    <div class="bars">${vals.map((x, k) => `<div class="b ${x.v > i.line ? 'hit' : ''}" style="--i:${k};height:${Math.max(3, (x.v / max) * 100)}%"><span>${Math.round(x.v * 10) / 10}</span><i>${esc(x.opp || '')}</i></div>`).join('')}
+    <div class="ln" style="bottom:${(i.line / max) * 100}%"></div></div>`;
+}
+
+function whyList(i) {
+  const notes = [];
+  if (i.pMarket != null) {
+    const at = Math.abs(i.line - i.bookLine) < 1e-9 ? `at ${fmtLine(i.bookLine)}` : `at ${fmtLine(i.bookLine)}, shifted to your line of ${fmtLine(i.line)}`;
+    notes.push(`Sportsbook price ${at}: ${pct(i.pick === 'more' ? i.pMarket : 1 - i.pMarket)} ${i.pick === 'more' ? 'More' : 'Less'} once the book's cut is removed.`);
+  }
+  if (i.ev) notes.push(`Stats model projects ${i.ev.mu.toFixed(1)} ${SHORT[i.stat]} in about ${i.proj.projMin.toFixed(0)} minutes.`);
+  if (i.proj?.ok) notes.push(...i.proj.notes, ...(i.ev?.luckNotes || []));
+  if (i.ev) {
+    const e = i.ev.envF;
+    notes.push(e > 1.02 ? 'Good scoring spot: the team is expected to score above its average tonight.' : e < 0.98 ? 'Tougher spot: the team is expected to score below its average tonight.' : 'Neutral scoring environment.');
+  }
+  if (!i.proj) notes.push('Stats model still loading.');
+  else if (!i.proj.ok) notes.push(i.proj.reason);
+  return notes;
+}
+
+function clearsText(prob) {
+  const ok = BREAKEVENS.filter(b => prob >= b.be);
+  if (!ok.length) return `Just below every break-even (${(prob * 100).toFixed(1)}% vs ${(BEST_BREAKEVEN * 100).toFixed(1)}% for the easiest, ${BREAKEVENS[0].label})`;
+  if (ok.length === BREAKEVENS.length) return 'Clears every entry type';
+  return `Clears ${ok.length} of ${BREAKEVENS.length} entry types, including ${ok[0].label}`;
+}
+
+const statPicker = stat => `<div class="stat-pick">${MANUAL_STATS.map(k => `<button class="chip ${k === stat ? 'on' : ''}" data-mstat="${k}">${esc(SHORT[k])}</button>`).join('')}</div>`;
+
+function pickSheetHTML(i) {
+  const p = S.playerById.get(i.playerId);
+  const onSlip = getSlip().some(s => s.key === i.key);
+  const g = S.gameById.get(i.gameId);
+  const lineNote = i.manual ? 'Your PrizePicks line'
+    : Math.abs(i.line - i.bookLine) < 1e-9 ? 'Sportsbook line · use − / + to match PrizePicks'
+    : `Your line · sportsbook has ${fmtLine(i.bookLine)}`;
+  return `<div class="sheet-head">
+      <img class="av" src="${esc(p?.headshot || '')}" alt="" onerror="this.style.visibility='hidden'">
+      <div style="flex:1;min-width:0"><h2>${esc(i.name)}</h2><div class="sub">${esc(teamAbbr(i.teamId))} ${esc(oppOf(i.teamId))}${g ? ` · ${g.state === 'pre' ? timeOf(g.date) : esc(g.detail)}` : ''}</div></div>
+      <button class="icon-btn close" aria-label="Close" style="font-style:normal;font-family:inherit">✕</button>
+    </div>
+    ${i.manual ? statPicker(i.stat) : ''}
+    ${i.prob != null ? `<div class="verdict">
+      ${ring(i.prob, i.pick, true, 'to hit')}
+      <div class="txt"><div class="big-side ${i.pick}">${i.pick === 'more' ? 'More' : 'Less'} ${fmtLine(i.line)}</div>
+      <div style="font-weight:600">${esc(STATS[i.stat].label)}</div>
+      <div class="edge">${clearsText(i.prob)}</div></div>
+    </div>` : `<div class="verdict"><div class="txt muted">Not enough data to price this line.</div></div>`}
+    <div class="stepper">
+      <button data-step="-0.5" aria-label="Lower line">−</button>
+      <div class="mid"><b>${fmtLine(i.line)}</b><span>${lineNote}</span></div>
+      <button data-step="0.5" aria-label="Raise line">+</button>
+    </div>
+    <div class="breakdown">
+      <div><span>Sportsbook</span><b>${i.pMarket != null ? pct(i.pick === 'less' ? 1 - i.pMarket : i.pMarket) : '–'}</b></div>
+      <div><span>Stats model</span><b>${i.pModel != null ? pct(i.pick === 'less' ? 1 - i.pModel : i.pModel) : '–'}</b></div>
+      <div><span>Projection</span><b>${i.ev ? i.ev.mu.toFixed(1) : '–'}</b></div>
+    </div>
+    ${barsHTML(i)}
+    <div class="section-t">Why</div>
+    <ul class="why">${whyList(i).map(n => `<li>${esc(n)}</li>`).join('')}</ul>
+    ${i.prob != null ? `<button class="cta ${onSlip ? 'ghost' : ''}" id="slip-toggle">${onSlip ? 'Remove from slip' : 'Add to slip'}</button>` : ''}`;
+}
+
+function openPick(key) {
+  const i = S.items.find(x => x.key === key);
+  if (!i) return;
+  S.sheet = i;
+  openSheet(pickSheetHTML(i));
+}
+
+// Price a player with no sportsbook line against the user's own PrizePicks line.
+async function openManual(playerId, stat = 'pts', line = null) {
+  const p = S.playerById.get(playerId);
+  let proj;
+  try { proj = await projectPlayer(playerId); } catch {}
+  if (line == null) {
+    line = proj?.ok ? Math.max(0.5, Math.floor(evaluate(proj, stat, 0.5).mu) + 0.5) : 10.5;
+  }
+  const item = computeItem({ key: `${playerId}|${stat}|m`, playerId, name: p.name, teamId: p.teamId, gameId: S.gameByTeam.get(p.teamId)?.id, stat, line, bookLine: line, manual: true, over: null, under: null });
+  S.sheet = item;
+  if ($('#sheet').classList.contains('on')) { $('#sheet-body').innerHTML = pickSheetHTML(item); animateRings($('#sheet')); }
+  else openSheet(pickSheetHTML(item));
+}
+
+$('#sheet').addEventListener('click', e => {
+  if (e.target.closest('.close')) return closeSheet();
+  const i = S.sheet;
+  if (!i) return;
+  const ms = e.target.closest('[data-mstat]');
+  if (ms) return openManual(i.playerId, ms.dataset.mstat);
+  const step = e.target.closest('[data-step]');
+  if (step) {
+    const nl = Math.max(0.5, i.line + Number(step.dataset.step));
+    if (i.manual) { i.line = nl; }
+    else {
+      const ov = overrides();
+      if (Math.abs(nl - i.bookLine) < 1e-9) delete ov[i.key]; else ov[i.key] = nl;
+      store.set(kOverride(), ov);
+    }
+    computeItem(i);
+    $('#sheet-body').innerHTML = pickSheetHTML(i);
+    $('#sheet').querySelectorAll('.ring[data-p]').forEach(r => r.style.setProperty('--p', r.dataset.p));
+    if (!i.manual) renderPicks(true);
+    return;
+  }
+  if (e.target.closest('#slip-toggle')) {
+    let slip = getSlip();
+    if (slip.some(s => s.key === i.key)) { slip = slip.filter(s => s.key !== i.key); toast('Removed from slip'); }
+    else { slip.push(slipEntry(i)); toast('Added to slip'); }
+    setSlip(slip);
+    closeSheet();
+  }
+});
+
+$('#info-btn').addEventListener('click', () => { S.sheet = null; openSheet($('#info-tpl').innerHTML); });
+
+// ---------- slip (live tracking) ----------
+function updateBadge() {
+  const n = getSlip().length;
+  const b = $('#slip-count');
+  b.hidden = !n;
+  b.textContent = n;
+}
+
 function elapsedMinutes(period, clock) {
   const [m, s] = String(clock || '0:00').split(':').map(Number);
   const left = (m || 0) + (s || 0) / 60;
-  if (period <= 4) return (period - 1) * 12 + (12 - left);
-  return 48 + (period - 5) * 5 + (5 - left);
+  return period <= 4 ? (period - 1) * 12 + (12 - left) : 48 + (period - 5) * 5 + (5 - left);
 }
 
-// Grade every saved line whose game is final, across all saved days.
+async function renderSlip() {
+  clearTimeout(S.liveTimer);
+  const slip = getSlip();
+  const box = $('#slip');
+  if (!slip.length) {
+    $('#slip-summary').innerHTML = '';
+    box.innerHTML = `<div class="empty"><b>Your slip is empty</b>Add picks from the Picks tab. They're tracked live here during games.</div>`;
+    return;
+  }
+  // The best way to play exactly these picks.
+  const probs = slip.map(s => s.prob || 0.5);
+  let best = null;
+  for (const kind of ['power', 'flex']) {
+    const pays = PAYOUTS[kind][probs.length];
+    if (!pays) continue;
+    const ev = entryEV(probs, pays);
+    if (!best || ev > best.ev) best = { kind, ev };
+  }
+  $('#slip-summary').innerHTML = best ? `<div class="hero"><div class="eyebrow">Your ${slip.length} picks</div>
+    <div class="headline"><h2>Play as ${slip.length}-pick ${best.kind === 'power' ? 'Power' : 'Flex'}</h2>
+    <div class="ev" style="color:${best.ev >= 1 ? 'var(--more)' : 'var(--less)'}">${best.ev >= 1 ? '+' : ''}${Math.round((best.ev - 1) * 100)}%<small>exp. return</small></div></div>
+    <div class="muted small">Based on pregame probabilities and standard payouts.</div></div>`
+    : `<div class="hero"><div class="eyebrow">Your ${slip.length} picks</div><div class="muted small">PrizePicks entries take 2 to 6 picks.</div></div>`;
+
+  if (!box.querySelector('.slip-row')) box.innerHTML = '<div class="skel"></div>'.repeat(Math.min(slip.length, 4));
+  try {
+    S.games = await D.scoreboard(S.dateStr);
+    S.games.forEach(g => { S.gameByTeam.set(g.home.id, g); S.gameByTeam.set(g.away.id, g); S.gameById.set(g.id, g); });
+    renderGames();
+  } catch {}
+  const rows = await Promise.all(slip.map(async s => {
+    const g = S.gameById.get(s.gameId);
+    if (!g || g.state === 'pre') return { s, g, phase: 'pre' };
+    try {
+      const b = await D.liveBox(g.id);
+      return { s, g, b, st: b.players.get(s.playerId), phase: b.state === 'post' ? 'post' : 'in' };
+    } catch { return { s, g, phase: 'err' }; }
+  }));
+  box.innerHTML = rows.map(slipRowHTML).join('');
+  animateRings(box);
+  if (rows.some(r => r.phase === 'in') && $('#view-slip').classList.contains('on')) S.liveTimer = setTimeout(renderSlip, 30_000);
+}
+
+function slipRowHTML(r, idx) {
+  const { s, g, st } = r;
+  const p = S.playerById.get(s.playerId);
+  const head = `<div class="slip-top"><img class="av" src="${esc(p?.headshot || '')}" alt="" onerror="this.style.visibility='hidden'">
+    <div class="who"><div class="nm">${esc(s.name)}</div><div class="ln"><span class="side ${s.pick}">${s.pick === 'more' ? 'MORE' : 'LESS'}</span> <b>${fmtLine(s.line)}</b> ${SHORT[s.stat]}</div></div>`;
+  const rm = `<button class="x" data-rm="${s.key}" aria-label="Remove">✕</button>`;
+  if (r.phase !== 'in' && r.phase !== 'post') {
+    return `<div class="slip-row" style="--i:${idx}">${head}<div class="prob">${ring(s.prob || 0.5, s.pick)}${rm}</div></div>
+      <div class="slip-meta" style="margin-top:8px"><span>${r.phase === 'err' ? "Couldn't load live stats" : g ? `Tips off ${timeOf(g.date)}` : ''}</span><span>pregame</span></div></div>`;
+  }
+  if (!st || st.didNotPlay) {
+    return `<div class="slip-row" style="--i:${idx}">${head}<div class="prob"><span class="result dnp">DNP</span>${rm}</div></div>
+      <div class="slip-meta" style="margin-top:8px"><span>Not playing. PrizePicks usually removes the pick and drops the entry one level.</span></div></div>`;
+  }
+  const cur = statValue(st, s.stat);
+  const fill = Math.min(100, (cur / Math.max(s.line, 0.5)) * 100);
+  let right, meta;
+  if (r.phase === 'post') {
+    const res = cur === s.line ? 'push' : (cur > s.line) === (s.pick === 'more') ? 'hit' : 'miss';
+    right = `<span class="result ${res}">${res.toUpperCase()}</span>`;
+    meta = `<span>Final · ${st.min} min</span><span>${Math.round(cur * 10) / 10} ${SHORT[s.stat]}</span>`;
+  } else {
+    const proj = S.proj.get(s.playerId);
+    const ev = proj?.ok ? evaluate(proj, s.stat, s.line) : null;
+    const lc = ev ? liveChance({
+      current: cur, line: s.line, pick: s.pick, rate: ev.rate * ev.envF, projMin: proj.projMin,
+      minPlayed: st.min || 0, gameElapsed: elapsedMinutes(r.b.period, r.b.clock), fouls: st.pf || 0,
+      continuous: !!STATS[s.stat].continuous, vmr: (ev.sigma * ev.sigma) / ev.mu,
+    }) : null;
+    right = lc ? ring(lc.p, s.pick) : '';
+    meta = `<span>${esc(r.b.detail)} · ${st.min || 0} min${(st.pf || 0) >= 4 ? ` · ${st.pf} fouls` : ''}</span><span><b style="color:var(--text)">${Math.round(cur * 10) / 10}</b> / ${fmtLine(s.line)}</span>`;
+  }
+  return `<div class="slip-row" style="--i:${idx}">${head}<div class="prob">${right}${rm}</div></div>
+    <div class="meter ${cur > s.line ? 'hit' : ''}"><div style="width:${fill}%"></div></div>
+    <div class="slip-meta">${meta}</div></div>`;
+}
+$('#slip').addEventListener('click', e => {
+  const b = e.target.closest('[data-rm]');
+  if (!b) return;
+  setSlip(getSlip().filter(s => s.key !== b.dataset.rm));
+  renderSlip();
+});
+
+// ---------- record ----------
 async function settleAll() {
   const keys = [];
-  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k?.startsWith('lines:')) keys.push(k); } } catch { return; }
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (/^(slip|recs):/.test(k || '')) keys.push(k); } } catch { return; }
   for (const k of keys) {
-    let lines; try { lines = JSON.parse(localStorage.getItem(k)) || []; } catch { continue; }
-    const todo = lines.filter(l => l.pick && !l.result && l.gameId);
+    const list = store.get(k, []);
+    const todo = list.filter(l => l.pick && !l.result && l.gameId);
     if (!todo.length) continue;
     let changed = false;
     for (const gameId of new Set(todo.map(l => l.gameId))) {
-      let box; try { box = await D.liveBox(gameId); } catch { continue; }
-      if (box.state !== 'post') continue;
+      let b; try { b = await D.liveBox(gameId); } catch { continue; }
+      if (b.state !== 'post') continue;
       for (const l of todo.filter(x => x.gameId === gameId)) {
-        const st = box.players.get(l.playerId);
+        const st = b.players.get(l.playerId);
         if (!st || st.didNotPlay || !st.min) { l.result = 'dnp'; changed = true; continue; }
         const v = statValue(st, l.stat);
         l.final = v;
@@ -533,179 +730,76 @@ async function settleAll() {
         changed = true;
       }
     }
-    if (changed) try { localStorage.setItem(k, JSON.stringify(lines)); } catch {}
+    if (changed) store.set(k, list);
   }
 }
 
-function recordHTML() {
+let recordWhich = 'recs';
+function renderRecord() {
   const all = [];
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k?.startsWith('lines:')) all.push(...(JSON.parse(localStorage.getItem(k)) || []));
+      if (k?.startsWith(`${recordWhich}:`)) all.push(...store.get(k, []));
     }
   } catch {}
   const graded = all.filter(l => l.result === 'hit' || l.result === 'miss');
-  if (!graded.length) return `<div class="card"><h2>Your record</h2><p class="small muted">Once games finish, every line you added is graded using the side the app favored. After enough picks you'll see whether the percentages hold up.</p></div>`;
-  const rate = arr => arr.length ? arr.filter(l => l.result === 'hit').length / arr.length : 0;
-  const buckets = [['50-54%', 0, BREAKEVEN.flex], ['54-58%', BREAKEVEN.flex, BREAKEVEN.power2], ['58-65%', BREAKEVEN.power2, 0.65], ['65%+', 0.65, 2]];
-  const rows = buckets.map(([label, lo, hi]) => {
-    const b = graded.filter(l => l.prob >= lo && l.prob < hi);
-    const exp = b.length ? b.reduce((s, l) => s + l.prob, 0) / b.length : 0;
-    return b.length ? `<tr><td>${label}</td><td>${b.length}</td><td>${pct(rate(b))}</td><td>${pct(exp)}</td></tr>` : '';
-  }).join('');
-  const hr = rate(graded);
-  return `<div class="card"><h2>Your record</h2>
-    <div class="kv">
-      <div><span>Graded</span><b>${graded.length}</b></div>
-      <div><span>Hit rate</span><b class="${hr >= BREAKEVEN.flex ? 'result hit' : 'result miss'}">${pct(hr)}</b></div>
-      <div><span>Flex needs</span><b>${pct(BREAKEVEN.flex)}</b></div>
-    </div>
-    <table class="scan-table"><thead><tr><th>App said</th><th>Picks</th><th>Hit</th><th>Expected</th></tr></thead><tbody>${rows}</tbody></table>
-    <p class="small muted">${graded.length < 100 ? `Small sample: ${graded.length} picks can swing a lot by luck. Judge after a few hundred.` : 'If "Hit" stays close to "Expected", the percentages are well calibrated.'} Pushes and DNPs aren't counted.</p>
-  </div>`;
-}
-
-async function renderLive() {
-  settleAll().then(() => { $('#record').innerHTML = recordHTML(); }).catch(() => {});
-  const tracked = getLines().filter(l => l.tracked);
-  const box = $('#live');
-  clearTimeout(S.liveTimer);
-  if (!tracked.length) {
-    box.innerHTML = '<div class="empty">Open a pick on the Board and tap “Track live” to follow it during the game.</div>';
-    $('#live-updated').textContent = '';
+  const seg = `<div class="seg"><button data-w="recs" class="${recordWhich === 'recs' ? 'on' : ''}">App's top picks</button><button data-w="slip" class="${recordWhich === 'slip' ? 'on' : ''}">My slip</button></div>`;
+  if (!graded.length) {
+    $('#record').innerHTML = seg + `<div class="empty"><b>No graded picks yet</b>${recordWhich === 'recs' ? "Each day the app saves its top picks before tip-off and grades them after the games." : 'Picks on your slip are graded after their games end.'} Over time this shows whether the percentages hold up.</div>`;
     return;
   }
-  if (!box.children.length || box.querySelector('.empty')) box.innerHTML = '<div class="empty"><span class="spinner"></span></div>';
-  // Refresh game states.
-  try { S.games = await D.scoreboard(S.dateStr); S.games.forEach(g => { S.gameByTeam.set(g.home.id, g); S.gameByTeam.set(g.away.id, g); }); renderGames(); } catch {}
-  const rows = await Promise.all(tracked.map(async l => {
-    const g = S.gameByTeam.get(l.teamId);
-    let ev = null, proj = null;
-    try { proj = await projectPlayer(l.playerId); if (proj.ok) ev = evaluate(proj, l.stat, l.line); } catch {}
-    if (!g || g.state === 'pre') return { l, g, ev, proj, phase: 'pre' };
-    try {
-      const box = await D.liveBox(g.id);
-      const s = box.players.get(l.playerId);
-      return { l, g, ev, proj, box, s, phase: box.state === 'post' ? 'post' : 'in' };
-    } catch { return { l, g, ev, proj, phase: 'err' }; }
-  }));
-  box.innerHTML = rows.map(liveHTML).join('');
-  $('#live-updated').textContent = `Updated ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
-  if (rows.some(r => r.phase === 'in') && $('#view-live').classList.contains('on')) {
-    S.liveTimer = setTimeout(renderLive, 30_000);
-  }
+  const hr = graded.filter(l => l.result === 'hit').length / graded.length;
+  const buckets = [['Under 57%', 0.5, 0.57], ['57–60%', 0.57, 0.6], ['60–65%', 0.6, 0.65], ['65%+', 0.65, 2]];
+  const rows = buckets.map(([label, lo, hi]) => {
+    const b = graded.filter(l => l.prob >= lo && l.prob < hi);
+    if (!b.length) return '';
+    const r = b.filter(l => l.result === 'hit').length / b.length;
+    const exp = b.reduce((s, l) => s + l.prob, 0) / b.length;
+    return `<div class="r"><span>${label}</span><span>${b.length}</span><span style="display:flex;align-items:center;gap:8px"><span class="track" style="flex:1"><div style="width:${r * 100}%"></div><i style="left:${exp * 100}%"></i></span>${pct(r)}</span></div>`;
+  }).join('');
+  $('#record').innerHTML = seg + `
+    <div class="stats3">
+      <div><span>Graded</span><b>${graded.length}</b></div>
+      <div><span>Hit rate</span><b style="color:${hr >= BEST_BREAKEVEN ? 'var(--more)' : 'var(--less)'}">${pct(hr)}</b></div>
+      <div><span>Needed</span><b>${pct(BEST_BREAKEVEN)}</b></div>
+    </div>
+    <div class="calib"><div class="r"><span>App said</span><span>Picks</span><span>Actual (marker = expected)</span></div>${rows}</div>
+    <p class="muted small" style="margin-top:12px">${graded.length < 100 ? `${graded.length} picks is a small sample, and luck dominates it. Judge after a few hundred.` : 'If the actual hit rate stays near the marker, the percentages are well calibrated.'} Ties and DNPs aren't counted.</p>`;
 }
+$('#record').addEventListener('click', e => {
+  const b = e.target.closest('[data-w]');
+  if (b) { recordWhich = b.dataset.w; renderRecord(); }
+});
 
-function liveHTML(r) {
-  const { l, g, ev, proj, s } = r;
-  const side = ev?.pick || 'more';
-  const head = `<div class="name">${esc(l.playerName)} <span class="side ${side}">${side.toUpperCase()}</span></div>
-    <div class="sub">${esc(STATS[l.stat].label)} ${l.line} · ${esc(g ? `${g.away.abbr} @ ${g.home.abbr}` : '')}</div>`;
-  if (r.phase === 'pre' || r.phase === 'err') {
-    const when = g ? new Date(g.date).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
-    return `<div class="pick ${ev ? tier(ev.prob) : ''}"><div class="pick-main" style="grid-template-columns:1fr auto">
-      <div>${head}<div class="sub">${r.phase === 'err' ? "Couldn't load live stats" : `Tips off ${when}`}</div></div>
-      <div class="prob"><div class="pct">${ev ? pct(ev.prob) : '–'}</div><span class="sub">pregame</span></div></div></div>`;
-  }
-  const cur = s ? statValue(s, l.stat) : 0;
-  if (!s || s.didNotPlay) {
-    return `<div class="pick"><div class="pick-main" style="grid-template-columns:1fr auto"><div>${head}<div class="sub">Not playing. PrizePicks usually removes or adjusts the pick.</div></div><div class="prob"><span class="result push">DNP</span></div></div></div>`;
-  }
-  const fill = Math.min(100, (cur / Math.max(l.line, 0.5)) * 100);
-  let right, sub;
-  if (r.phase === 'post') {
-    const res = cur === l.line ? 'push' : (cur > l.line) === (side === 'more') ? 'hit' : 'miss';
-    right = `<span class="result ${res}">${res.toUpperCase()}</span>`;
-    sub = `Final: ${Math.round(cur * 10) / 10} in ${s.min} min`;
-  } else {
-    const lc = ev ? liveChance({
-      current: cur, line: l.line, pick: side, rate: ev.rate * ev.envF, projMin: proj.projMin,
-      minPlayed: s.min || 0, gameElapsed: elapsedMinutes(r.box.period, r.box.clock), fouls: s.pf || 0,
-      continuous: !!STATS[l.stat].continuous, vmr: (ev.sigma * ev.sigma) / ev.mu,
-    }) : null;
-    right = `<div class="pct">${lc ? pct(lc.p) : '–'}</div><span class="sub">live chance</span>`;
-    const foul = (s.pf || 0) >= 4 ? ` · ${s.pf} fouls` : '';
-    sub = `${esc(r.box.detail)} · ${s.min || 0} min${foul}`;
-  }
-  return `<div class="pick ${r.phase === 'post' ? '' : ''}"><div class="pick-main" style="grid-template-columns:1fr auto">
-    <div>${head}
-      <div class="live-bar"><div style="width:${fill}%"></div></div>
-      <div class="sub"><b>${Math.round(cur * 10) / 10}</b> of ${l.line} · ${sub}</div>
-    </div><div class="prob">${right}</div></div></div>`;
-}
-
-// ---------- news ----------
-const TAG_TEXT = {
-  restriction: 'Possible minutes limit',
-  returning: 'Return in view',
-  rest: 'Rest or maintenance mentioned',
-  gtd: 'Game-time decision',
-  bench: 'Role change: bench',
-  start: 'Role change: may start',
-};
-function statusText(st) {
-  const s = (st || '').toLowerCase();
-  if (s === 'out') return 'Out';
-  if (s === 'doubtful') return 'Doubtful';
-  if (s === 'questionable') return 'Questionable';
-  if (s === 'day-to-day') return 'Day-to-day';
-  return st || 'Listed';
-}
-
-function renderNews() {
-  if (!S.players.length) { $('#news').innerHTML = '<div class="empty"><span class="spinner"></span></div>'; return; }
-  const byTeam = new Map();
-  for (const p of S.players) {
-    const inj = S.injuries.get(p.id);
-    const articles = S.news.filter(a => a.athleteIds.includes(p.id) || norm(a.text).includes(norm(p.name)));
-    if (!inj && !articles.length) continue;
-    const tags = interpretNotes([inj?.short, ...articles.map(a => a.text)]);
-    const parts = [];
-    if (inj) parts.push(statusText(inj.status));
-    const tl = timeline(inj?.short);
-    if (tl) parts.push(tl);
-    for (const t of tags) if (TAG_TEXT[t] && !(t === 'gtd' && inj)) parts.push(TAG_TEXT[t]);
-    if (!parts.length && articles.length) parts.push('In the news today');
-    const impact = (inj?.status || '').toLowerCase() === 'out'
-      ? 'Won\'t play. Teammates may see more minutes and shots.'
-      : tags.has('restriction') ? 'Minutes may be capped. Lean cautious on More picks.'
-      : (inj ? 'Status uncertain. Re-check near tip-off.' : '');
-    const src = articles[0]?.link || inj?.link;
-    const arr = byTeam.get(p.teamId) || [];
-    arr.push({ p, parts, impact, src, out: (inj?.status || '').toLowerCase() === 'out' });
-    byTeam.set(p.teamId, arr);
-  }
-  if (!byTeam.size) { $('#news').innerHTML = '<div class="empty">No injury or role news for this slate.</div>'; return; }
-  $('#news').innerHTML = [...byTeam].map(([tid, arr]) => `<div class="news-team">${esc(teamAbbr(tid))} ${esc(oppOf(tid))}</div>` +
-    arr.sort((a, b) => b.out - a.out).map(x => `<div class="news-item">
-      <div class="top-line"><span>${esc(x.p.name)}</span><span class="flag ${x.out ? 'bad' : ''}">${esc(x.parts[0])}</span></div>
-      ${x.parts.length > 1 ? `<div class="small muted">${esc(x.parts.slice(1).join(' · '))}</div>` : ''}
-      ${x.impact ? `<div class="small">${esc(x.impact)}</div>` : ''}
-      ${x.src ? `<a href="${esc(x.src)}" target="_blank" rel="noopener">Source ↗</a>` : ''}
-    </div>`).join('')).join('');
-}
-
-// ---------- nav ----------
+// ---------- navigation ----------
+const TITLES = { slip: 'Slip', record: 'Record' };
 document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
+  const v = b.dataset.view;
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
-  document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === `view-${b.dataset.view}`));
-  window.scrollTo(0, 0);
-  if (b.dataset.view === 'live') renderLive();
+  document.querySelectorAll('.view').forEach(x => x.classList.toggle('on', x.id === `view-${v}`));
+  $('#screen-title').textContent = v === 'picks' ? (S.dayOffset ? 'Tomorrow' : 'Tonight') : TITLES[v];
+  $('#day-btn').style.visibility = v === 'picks' ? '' : 'hidden';
+  window.scrollTo({ top: 0 });
+  if (v === 'slip') renderSlip();
+  if (v === 'record') { renderRecord(); settleAll().then(renderRecord); }
 }));
-document.querySelectorAll('.day-toggle button').forEach(b => b.addEventListener('click', () => {
-  document.querySelectorAll('.day-toggle button').forEach(x => x.classList.toggle('on', x === b));
-  S.dayOffset = Number(b.dataset.day);
-  projCache.clear(); freedCache.clear();
-  $('#scan-btn').textContent = 'Load';
+$('#day-btn').addEventListener('click', () => {
+  S.dayOffset = S.dayOffset ? 0 : 1;
+  $('#day-label').textContent = S.dayOffset ? 'Tomorrow' : 'Today';
+  $('#screen-title').textContent = S.dayOffset ? 'Tomorrow' : 'Tonight';
   loadSlate();
-}));
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && $('#view-live').classList.contains('on')) renderLive();
+  if (document.visibilityState !== 'visible') return;
+  if ($('#view-slip').classList.contains('on')) renderSlip();
+  else if (S.games.length && Date.now() - S.propsAt > 5 * 60_000) loadProps(); // lines move during the day
 });
 
 // ---------- boot ----------
-fillStats();
+try { Object.keys(localStorage).filter(k => k.startsWith('lines:')).forEach(k => localStorage.removeItem(k)); } catch {}
 D.pruneCache();
+renderChips();
 loadSlate();
+settleAll().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

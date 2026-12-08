@@ -265,3 +265,47 @@ export async function news() {
     text: `${a.headline || ''} ${a.description || ''}`,
   }));
 }
+
+// Sportsbook (DraftKings via ESPN) player-prop lines for a game. Free and public.
+// Each two-way market comes as a pair of prices at the same line; the first is the over.
+const CORE = 'https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba';
+const PROP_TYPES = {
+  'Total Points': 'pts',
+  'Total Rebounds': 'reb',
+  'Total Assists': 'ast',
+  'Total Points, Rebounds, and Assists': 'pra',
+  'Total Points and Rebounds': 'pr',
+  'Total Points and Assists': 'pa',
+  'Total Assists and Rebounds': 'ra',
+  'Total 3-Point Field Goals': 'fg3m',
+  'Total Steals': 'stl',
+  'Total Blocks': 'blk',
+  'Total Turnovers': 'to',
+};
+
+export async function propLines(eventId) {
+  const base = `${CORE}/events/${eventId}/competitions/${eventId}/odds/100/propBets?lang=en&region=us&limit=1000`;
+  let first;
+  try { first = await getJSON(base, 5 * 60_000); } catch { return []; }
+  const pages = [first];
+  for (let p = 2; p <= (first.pageCount || 1); p++) {
+    try { pages.push(await getJSON(`${base}&page=${p}`, 5 * 60_000)); } catch {}
+  }
+  const groups = new Map();
+  for (const it of pages.flatMap(p => p.items || [])) {
+    const stat = PROP_TYPES[it.type?.name];
+    const athleteId = it.athlete?.$ref?.match(/athletes\/(\d+)/)?.[1];
+    const line = it.current?.target?.value;
+    const american = Number(it.odds?.american?.value);
+    if (!stat || !athleteId || line == null || !Number.isFinite(american)) continue;
+    const k = `${athleteId}|${stat}|${line}`;
+    if (!groups.has(k)) groups.set(k, { athleteId, stat, line, prices: [] });
+    groups.get(k).prices.push(american);
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    if (g.prices.length !== 2) continue;
+    out.push({ athleteId: g.athleteId, stat: g.stat, line: g.line, over: g.prices[0], under: g.prices[1], eventId });
+  }
+  return out;
+}
